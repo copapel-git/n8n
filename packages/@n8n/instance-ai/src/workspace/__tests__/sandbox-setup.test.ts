@@ -1,18 +1,88 @@
+const { packWorkspaceSdkMockState, resolveMockWorkspaceRoot, sandboxFsMockState } = vi.hoisted(
+	() => ({
+		packWorkspaceSdkMockState: {
+			isEnabled: false,
+			packSandboxLinkedWorkspacePackages: vi.fn(),
+		},
+		resolveMockWorkspaceRoot: async (workspace: {
+			filesystem?: { basePath?: string };
+		}): Promise<string> => {
+			await Promise.resolve();
+			const basePath = workspace.filesystem?.basePath;
+			if (typeof basePath === 'string' && basePath.length > 0) {
+				return basePath;
+			}
+
+			return '/home/daytona/workspace';
+		},
+		// Mutable mock state for `../sandbox-fs`. A top-level `vi.mock` (below)
+		// delegates to these, so each test swaps behaviour by assigning here —
+		// no per-test `vi.resetModules()` + dynamic `import`, which races and
+		// flakes when many vitest processes run concurrently (e.g. CI).
+		sandboxFsMockState: {
+			runInSandbox:
+				vi.fn<
+					(
+						...args: [SandboxWorkspace, string, string?]
+					) => Promise<{ exitCode: number; stdout: string; stderr: string }>
+				>(),
+			readFileViaSandbox: vi.fn<(...args: [SandboxWorkspace, string]) => Promise<string | null>>(),
+		},
+	}),
+);
+
+vi.mock('../pack-workspace-sdk', () => ({
+	isLinkWorkspaceSdkEnabled: () => packWorkspaceSdkMockState.isEnabled,
+	packSandboxLinkedWorkspacePackages: packWorkspaceSdkMockState.packSandboxLinkedWorkspacePackages,
+}));
+
+vi.mock('@n8n/agents/sandbox', async (importOriginal) => {
+	const actual = await importOriginal<Record<string, unknown>>();
+	return {
+		...actual,
+		getWorkspaceRoot: resolveMockWorkspaceRoot,
+	};
+});
+
+vi.mock('../sandbox-fs', () => ({
+	runInSandbox: async (...args: [SandboxWorkspace, string, string?]) =>
+		await sandboxFsMockState.runInSandbox(...args),
+	readFileViaSandbox: async (...args: [SandboxWorkspace, string]) =>
+		await sandboxFsMockState.readFileViaSandbox(...args),
+	writeFileViaSandbox: async (workspace: SandboxWorkspace, path: string) => {
+		const result = await sandboxFsMockState.runInSandbox(workspace, `write '${path}'`);
+		if (result.exitCode !== 0) {
+			throw new Error(`Failed to write file ${path}: ${result.stderr}`);
+		}
+	},
+	retryTransientSandboxIo: async (op: () => Promise<unknown>) => await op(),
+	isTransientSandboxIoError: () => false,
+	escapeSingleQuotes: (value: string) => value.replace(/'/g, "'\\''"),
+}));
+
+import { createDeferredPromise } from '@n8n/utils/promise/deferred-promise';
+import { execFileSync } from 'node:child_process';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { jsonParse } from 'n8n-workflow';
-import { gzipSync } from 'node:zlib';
 import type { Mock } from 'vitest';
 
+import { buildKnowledgeBaseWorkspaceBundle } from '../../knowledge-base/materialize-knowledge-base';
 import type { InstanceAiContext, SearchableNodeDescription } from '../../types';
-import type { BuilderTemplatesBundle } from '../builder-templates-service';
 import type { SandboxWorkspace } from '../sandbox-fs';
-import type { setupSandboxWorkspace as setupSandboxWorkspaceFunction } from '../sandbox-setup';
-import { formatNodeCatalogLine, getWorkspaceRoot } from '../sandbox-setup';
+import {
+	isSandboxWorkspaceInitialized,
+	setupSandboxWorkspace,
+	type formatNodeCatalogLine as formatNodeCatalogLineFunction,
+} from '../sandbox-setup';
 
-type SetupSandboxWorkspace = typeof setupSandboxWorkspaceFunction;
+type SetupSandboxWorkspace = typeof setupSandboxWorkspace;
+type FormatNodeCatalogLine = typeof formatNodeCatalogLineFunction;
 type LinkWorkspaceSdkIfEnabled = (
 	workspace: SandboxWorkspace,
 	root: string,
-	logger?: { error: Mock; info: Mock },
+	logger: { error: Mock; info: Mock; warn: Mock; debug: Mock },
 ) => Promise<void>;
 type RunInSandboxMock = Mock<
 	(
@@ -20,86 +90,123 @@ type RunInSandboxMock = Mock<
 	) => Promise<{ exitCode: number; stdout: string; stderr: string }>
 >;
 type ReadFileViaSandboxMock = Mock<(...args: [SandboxWorkspace, string]) => Promise<string | null>>;
+const LINK_WORKSPACE_SDK_ENV = 'N8N_INSTANCE_AI_SANDBOX_LINK_SDK';
 
-function createSetupContext(
-	templatesBundle: BuilderTemplatesBundle | null = null,
-): InstanceAiContext {
+function restoreLinkWorkspaceSdkEnv(value: string | undefined): void {
+	if (value === undefined) {
+		delete process.env[LINK_WORKSPACE_SDK_ENV];
+	} else {
+		process.env[LINK_WORKSPACE_SDK_ENV] = value;
+	}
+}
+
+function createSetupContext(): InstanceAiContext {
 	return {
+		logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 		nodeService: {
 			listSearchable: vi.fn().mockResolvedValue([]),
 		},
 		workflowService: {
-			list: vi.fn().mockResolvedValue([]),
+			list: vi.fn().mockResolvedValue({ workflows: [], total: 0, totalInScope: 0 }),
 			get: vi.fn(),
 		},
-		...(templatesBundle
-			? {
-					templatesService: {
-						getBundle: vi.fn().mockResolvedValue(templatesBundle),
-						getVersion: vi.fn().mockReturnValue(templatesBundle.version),
-					},
-				}
-			: {}),
 	} as unknown as InstanceAiContext;
 }
 
-function createLocalWorkspace(
+function mockDaytonaExecuteCommand(command: string): {
+	exitCode: number;
+	stdout: string;
+	stderr: string;
+} {
+	if (command === 'echo $HOME') {
+		return { exitCode: 0, stdout: '/home/daytona\n', stderr: '' };
+	}
+
+	if (command.startsWith('cat ')) {
+		return { exitCode: 1, stdout: '', stderr: '' };
+	}
+
+	return { exitCode: 0, stdout: '', stderr: '' };
+}
+
+function createFilesystemWorkspace(
 	writeFile: Mock<(...args: [string, string | Buffer, { recursive?: boolean }?]) => Promise<void>>,
 	mkdir?: Mock<(...args: [string, { recursive?: boolean }?]) => Promise<void>>,
+	sandboxProvider: 'daytona' | 'n8n-sandbox' = 'daytona',
 ): SandboxWorkspace {
 	return {
 		filesystem: {
-			provider: 'local',
-			basePath: '/sandbox',
+			provider: 'daytona',
 			writeFile,
 			mkdir:
 				mkdir ??
 				vi.fn<(...args: [string, { recursive?: boolean }?]) => Promise<void>>(async () => {}),
 		},
+		sandbox: {
+			provider: sandboxProvider,
+			executeCommand: vi.fn(async (command: string) => {
+				await Promise.resolve();
+				return mockDaytonaExecuteCommand(command);
+			}),
+		},
 	};
 }
 
-async function loadSetupSandboxWorkspaceWithFsMocks(
+function createLocalWorkspace(
+	writeFile: Mock<(...args: [string, string | Buffer, { recursive?: boolean }?]) => Promise<void>>,
+	mkdir?: Mock<(...args: [string, { recursive?: boolean }?]) => Promise<void>>,
+	readFile: Mock<(...args: [string]) => Promise<string | Buffer>> = vi.fn(
+		async () => await Promise.reject(new Error('ENOENT')),
+	),
+): SandboxWorkspace {
+	return {
+		filesystem: {
+			provider: 'local',
+			basePath: '/sandbox',
+			readFile,
+			writeFile,
+			mkdir:
+				mkdir ??
+				vi.fn<(...args: [string, { recursive?: boolean }?]) => Promise<void>>(
+					async () => await Promise.resolve(),
+				),
+		},
+		sandbox: {
+			executeCommand: vi.fn().mockResolvedValue({ exitCode: 0, stdout: '', stderr: '' }),
+		},
+	};
+}
+
+function loadSetupSandboxWorkspaceWithFsMocks(
 	runInSandbox: RunInSandboxMock,
 	readFileViaSandbox: ReadFileViaSandboxMock,
-): Promise<SetupSandboxWorkspace> {
-	vi.resetModules();
-	vi.doMock('../sandbox-fs', () => ({
-		runInSandbox,
-		readFileViaSandbox,
-		writeFileViaSandbox: async (workspace: SandboxWorkspace, path: string) => {
-			const result = await runInSandbox(workspace, `write '${path}'`);
-			if (result.exitCode !== 0) {
-				throw new Error(`Failed to write file ${path}: ${result.stderr}`);
-			}
-		},
-		escapeSingleQuotes: (value: string) => value.replace(/'/g, "'\\''"),
-	}));
-
-	const sandboxSetup = (await import('../sandbox-setup')) as {
-		setupSandboxWorkspace: SetupSandboxWorkspace;
-	};
-
-	return sandboxSetup.setupSandboxWorkspace;
+): SetupSandboxWorkspace {
+	packWorkspaceSdkMockState.isEnabled = false;
+	sandboxFsMockState.runInSandbox = runInSandbox;
+	sandboxFsMockState.readFileViaSandbox = readFileViaSandbox;
+	return setupSandboxWorkspace;
 }
 
 async function loadLinkWorkspaceSdkWithMocks(
-	packWorkspaceSdk: Mock,
+	packSandboxLinkedWorkspacePackages: Mock,
 	runInSandbox: RunInSandboxMock,
 ): Promise<LinkWorkspaceSdkIfEnabled> {
+	packWorkspaceSdkMockState.isEnabled = true;
+	packWorkspaceSdkMockState.packSandboxLinkedWorkspacePackages.mockReset();
+	packWorkspaceSdkMockState.packSandboxLinkedWorkspacePackages.mockImplementation(
+		packSandboxLinkedWorkspacePackages,
+	);
 	vi.resetModules();
-	vi.doMock('../pack-workspace-sdk', () => ({
-		isLinkWorkspaceSdkEnabled: () => true,
-		packWorkspaceSdk,
-	}));
 	vi.doMock('../sandbox-fs', () => ({
 		runInSandbox,
 		readFileViaSandbox: vi.fn(),
 		writeFileViaSandbox: vi.fn(),
+		retryTransientSandboxIo: async (op: () => Promise<unknown>) => await op(),
+		isTransientSandboxIoError: () => false,
 		escapeSingleQuotes: (value: string) => value.replace(/'/g, "'\\''"),
 	}));
 
-	const sandboxSetup = (await import('../sandbox-setup')) as {
+	const sandboxSetup = (await import('../sandbox-setup.js')) as {
 		linkWorkspaceSdkIfEnabled: LinkWorkspaceSdkIfEnabled;
 	};
 
@@ -114,6 +221,7 @@ async function loadSandboxPackageJson(linkSdk: boolean): Promise<{
 	// import, then re-import sandbox-setup so its env-dependent PACKAGE_JSON constant
 	// is re-evaluated. Using `await import` (rather than `vi.importActual`) keeps the
 	// module-cache interaction consistent with the doMock-based loaders above.
+	packWorkspaceSdkMockState.isEnabled = linkSdk;
 	vi.doUnmock('../sandbox-fs');
 	vi.resetModules();
 	if (linkSdk) {
@@ -122,7 +230,7 @@ async function loadSandboxPackageJson(linkSdk: boolean): Promise<{
 		delete process.env.N8N_INSTANCE_AI_SANDBOX_LINK_SDK;
 	}
 
-	const sandboxSetup = await import('../sandbox-setup');
+	const sandboxSetup = await import('../sandbox-setup.js');
 	const packageJson = sandboxSetup.PACKAGE_JSON;
 
 	return jsonParse<{
@@ -136,11 +244,8 @@ describe('PACKAGE_JSON', () => {
 
 	afterEach(() => {
 		vi.resetModules();
-		if (originalLinkSdk === undefined) {
-			delete process.env.N8N_INSTANCE_AI_SANDBOX_LINK_SDK;
-		} else {
-			process.env.N8N_INSTANCE_AI_SANDBOX_LINK_SDK = originalLinkSdk;
-		}
+		packWorkspaceSdkMockState.isEnabled = false;
+		restoreLinkWorkspaceSdkEnv(originalLinkSdk);
 	});
 
 	it('should include a registry SDK dependency when workspace SDK linking is disabled', async () => {
@@ -148,6 +253,7 @@ describe('PACKAGE_JSON', () => {
 
 		expect(packageJson.dependencies['@n8n/workflow-sdk']).toBeDefined();
 		expect(packageJson.dependencies.tsx).toBeDefined();
+		expect(packageJson.dependencies.typescript).toBe('7.0.2');
 	});
 
 	it('should omit the registry SDK dependency when workspace SDK linking is enabled', async () => {
@@ -155,46 +261,287 @@ describe('PACKAGE_JSON', () => {
 
 		expect(packageJson.dependencies).not.toHaveProperty('@n8n/workflow-sdk');
 		expect(packageJson.dependencies.tsx).toBeDefined();
+		expect(packageJson.dependencies.typescript).toBe('7.0.2');
+	});
+
+	it('should use local tarballs for snapshot workspace packages', async () => {
+		const { buildSnapshotPackageJson } = await import('../sandbox-setup.js');
+
+		const packageJson = jsonParse<{ dependencies: Record<string, string> }>(
+			buildSnapshotPackageJson([
+				{
+					filename: 'n8n-utils-1.55.0.tgz',
+					packageName: '@n8n/utils',
+					packagePath: '/repo/packages/@n8n/utils',
+					tarball: Buffer.from('utils'),
+					version: '1.55.0',
+				},
+				{
+					filename: 'n8n-workflow-sdk-0.41.0.tgz',
+					packageName: '@n8n/workflow-sdk',
+					packagePath: '/repo/packages/@n8n/workflow-sdk',
+					tarball: Buffer.from('sdk'),
+					version: '0.41.0',
+				},
+			]),
+		);
+
+		expect(packageJson.dependencies).toMatchObject({
+			'@n8n/utils': 'file:.n8n-packages/n8n-utils-1.55.0.tgz',
+			'@n8n/workflow-sdk': 'file:.n8n-packages/n8n-workflow-sdk-0.41.0.tgz',
+			tsx: expect.any(String),
+			typescript: '7.0.2',
+		});
 	});
 });
+describe('BUILD_MJS', () => {
+	let dir: string;
+
+	beforeEach(async () => {
+		dir = await mkdtemp(join(tmpdir(), 'instance-ai-build-mjs-'));
+		const sdkDir = join(dir, 'node_modules', '@n8n', 'workflow-sdk');
+		await mkdir(sdkDir, { recursive: true });
+		await writeFile(
+			join(sdkDir, 'package.json'),
+			JSON.stringify({ name: '@n8n/workflow-sdk', type: 'module', exports: './index.js' }),
+		);
+		await writeFile(join(dir, 'workflow.mjs'), WORKFLOW_STUB);
+	});
+
+	afterEach(async () => {
+		await rm(dir, { recursive: true, force: true });
+	});
+
+	const WORKFLOW_STUB = `export default {
+  validate: () => ({ errors: [], warnings: [{ code: 'GRAPH', message: 'graph warning', severity: 'warning' }] }),
+  toJSON: () => ({ name: 'wf', nodes: [], connections: {} }),
+};
+`;
+
+	async function runBuild(sdkSource: string): Promise<{ success: boolean; warnings: unknown[] }> {
+		await writeFile(join(dir, 'node_modules', '@n8n', 'workflow-sdk', 'index.js'), sdkSource);
+		vi.resetModules();
+		const { BUILD_MJS } = await import('../sandbox-setup.js');
+		await writeFile(join(dir, 'build.mjs'), BUILD_MJS);
+		const stdout = execFileSync(process.execPath, ['build.mjs', join(dir, 'workflow.mjs')], {
+			cwd: dir,
+			encoding: 'utf8',
+		});
+		return jsonParse<{ success: boolean; warnings: unknown[] }>(stdout);
+	}
+
+	it('should report SDK source lint findings with the build warnings', async () => {
+		const result = await runBuild(`export function validateWorkflowBuilder(wf, options) {
+  if (!options.lint || !options.source.includes('export default')) throw new Error('bad options');
+  return { lint: [
+    { code: 'JS_LINT', message: 'js finding', line: 3, nodeName: 'Code', parameterPath: 'jsCode', severity: 'informational', lintTarget: 'jsCode' },
+    { code: 'PY_LINT', message: 'py finding', nodeName: 'Py', severity: 'informational', lintTarget: 'pythonCode' },
+    { code: 'SDK_LINT', message: 'sdk finding', severity: 'informational' },
+  ] };
+}
+`);
+
+		expect(result.success).toBe(true);
+		expect(result.warnings).toEqual([
+			{ code: 'GRAPH', message: 'graph warning', severity: 'warning' },
+			{
+				code: 'JS_LINT',
+				message: 'line 3: js finding',
+				nodeName: 'Code',
+				parameterPath: 'jsCode',
+				severity: 'informational',
+			},
+			{
+				code: 'SDK_LINT',
+				message: 'sdk finding',
+				nodeName: null,
+				parameterPath: null,
+				severity: 'informational',
+			},
+		]);
+	});
+
+	it('should still succeed when the SDK source lint throws', async () => {
+		const result = await runBuild(
+			"export function validateWorkflowBuilder() { throw new Error('lint crashed'); }\n",
+		);
+
+		expect(result.success).toBe(true);
+		expect(result.warnings).toEqual([
+			{ code: 'GRAPH', message: 'graph warning', severity: 'warning' },
+		]);
+	});
+});
+
+/** npm install commands issued, ignoring how cwd/options were passed. */
+function installCommandsFrom(runInSandbox: RunInSandboxMock): string[] {
+	return runInSandbox.mock.calls
+		.map(([, command]) => command)
+		.filter((command) => command.startsWith('npm install'))
+		.map((command) => command.split(' && ')[0]);
+}
 
 describe('setupSandboxWorkspace', () => {
 	afterEach(() => {
 		vi.doUnmock('../sandbox-fs');
 		vi.resetModules();
+		packWorkspaceSdkMockState.isEnabled = false;
 	});
 
-	it('writes the initialized marker only after workspace files and npm install succeed', async () => {
-		const runInSandbox: RunInSandboxMock =
-			vi.fn<
-				(
-					...args: [SandboxWorkspace, string, string?]
-				) => Promise<{ exitCode: number; stdout: string; stderr: string }>
-			>();
+	it('writes the initialized marker in the same command as a successful npm install', async () => {
+		const runInSandbox: RunInSandboxMock = vi.fn();
 		runInSandbox.mockResolvedValue({ exitCode: 0, stdout: '', stderr: '' });
-		const readFileViaSandbox: ReadFileViaSandboxMock =
-			vi.fn<(...args: [SandboxWorkspace, string]) => Promise<string | null>>();
+		const readFileViaSandbox: ReadFileViaSandboxMock = vi.fn();
 		readFileViaSandbox.mockResolvedValue(null);
-		const setupSandboxWorkspace = await loadSetupSandboxWorkspaceWithFsMocks(
-			runInSandbox,
-			readFileViaSandbox,
-		);
+		const setup = loadSetupSandboxWorkspaceWithFsMocks(runInSandbox, readFileViaSandbox);
 		const writeFile = vi.fn<
 			(...args: [string, string | Buffer, { recursive?: boolean }?]) => Promise<void>
 		>(async () => {});
 
-		await setupSandboxWorkspace(createLocalWorkspace(writeFile), createSetupContext());
-
-		const markerCallIndex = writeFile.mock.calls.findIndex(
-			([path]) => path === '/sandbox/.sandbox-initialized',
+		await expect(setup(createFilesystemWorkspace(writeFile), createSetupContext())).resolves.toBe(
+			true,
 		);
-		expect(markerCallIndex).toBeGreaterThan(-1);
-		expect(writeFile.mock.invocationCallOrder[markerCallIndex]).toBeGreaterThan(
-			runInSandbox.mock.invocationCallOrder[0],
+
+		const installCommand = runInSandbox.mock.calls
+			.map(([, command]) => command)
+			.find((command) => command.startsWith('npm install'));
+		expect(installCommand).toMatch(/^npm install [^&]+ && .*> '?\.sandbox-initialized'?$/);
+		expect(writeFile.mock.calls.map(([path]) => path)).not.toContain(
+			'/home/daytona/workspace/.sandbox-initialized',
 		);
 	});
 
-	it('always creates workflows/, src/, and chunks/ even when no workflows exist', async () => {
+	it('writes the initialized marker after linking the workspace SDK', async () => {
+		const runInSandbox: RunInSandboxMock = vi.fn();
+		runInSandbox.mockResolvedValue({ exitCode: 0, stdout: '', stderr: '' });
+		const readFileViaSandbox: ReadFileViaSandboxMock = vi.fn();
+		readFileViaSandbox.mockResolvedValue(null);
+		const setup = loadSetupSandboxWorkspaceWithFsMocks(runInSandbox, readFileViaSandbox);
+		packWorkspaceSdkMockState.isEnabled = true;
+		packWorkspaceSdkMockState.packSandboxLinkedWorkspacePackages.mockResolvedValue([
+			{
+				filename: 'workflow-sdk.tgz',
+				tarball: Buffer.from('sdk'),
+				version: '1.0.0',
+				packageName: '@n8n/workflow-sdk',
+				packagePath: '/host/sdk',
+			},
+		]);
+
+		await expect(
+			setup(createFilesystemWorkspace(vi.fn(async () => {})), createSetupContext()),
+		).resolves.toBe(true);
+
+		const commands = runInSandbox.mock.calls.map(([, command]) => command);
+		const markerIndex = commands.findIndex((command) => command.includes('.sandbox-initialized'));
+		const linkIndex = commands.findIndex((command) => command.includes('workflow-sdk.tgz'));
+		expect(linkIndex).toBeGreaterThan(-1);
+		expect(markerIndex).toBeGreaterThan(linkIndex);
+	});
+
+	it('writes workspace files one by one when the batch write fails', async () => {
+		const runInSandbox: RunInSandboxMock = vi.fn();
+		runInSandbox.mockResolvedValue({ exitCode: 0, stdout: '', stderr: '' });
+		const readFileViaSandbox: ReadFileViaSandboxMock = vi.fn();
+		readFileViaSandbox.mockResolvedValue(null);
+		const setup = loadSetupSandboxWorkspaceWithFsMocks(runInSandbox, readFileViaSandbox);
+		const writeFile = vi.fn<
+			(...args: [string, string | Buffer, { recursive?: boolean }?]) => Promise<void>
+		>(async () => {});
+		const workspace = createFilesystemWorkspace(writeFile);
+		if (!workspace.filesystem) throw new Error('Expected test workspace to include a filesystem');
+		workspace.filesystem.writeFiles = vi.fn(async () => {
+			throw new Error('bulk upload failed');
+		});
+
+		await expect(setup(workspace, createSetupContext())).resolves.toBe(true);
+
+		expect(writeFile.mock.calls.map(([path]) => path)).toContain(
+			'/home/daytona/workspace/package.json',
+		);
+	});
+
+	it('reads the initialization marker when setup already ran in this fresh sandbox', async () => {
+		const runInSandbox: RunInSandboxMock = vi.fn();
+		runInSandbox.mockResolvedValue({ exitCode: 0, stdout: '', stderr: '' });
+		const readFileViaSandbox: ReadFileViaSandboxMock = vi.fn();
+		readFileViaSandbox.mockResolvedValue(null);
+		const setup = loadSetupSandboxWorkspaceWithFsMocks(runInSandbox, readFileViaSandbox);
+		const workspace = createFilesystemWorkspace(vi.fn(async () => {}));
+		workspace.sandbox = { ...workspace.sandbox, createdFreshSandbox: true };
+
+		await expect(setup(workspace, createSetupContext())).resolves.toBe(true);
+		readFileViaSandbox.mockResolvedValue('2024-01-01T00:00:00Z');
+
+		await expect(setup(workspace, createSetupContext())).resolves.toBe(false);
+	});
+
+	it('writes workspace files in one batch when the filesystem supports it', async () => {
+		const runInSandbox: RunInSandboxMock = vi.fn();
+		runInSandbox.mockResolvedValue({ exitCode: 0, stdout: '', stderr: '' });
+		const readFileViaSandbox: ReadFileViaSandboxMock = vi.fn();
+		readFileViaSandbox.mockResolvedValue(null);
+		const setup = loadSetupSandboxWorkspaceWithFsMocks(runInSandbox, readFileViaSandbox);
+		const writeFile = vi.fn<
+			(...args: [string, string | Buffer, { recursive?: boolean }?]) => Promise<void>
+		>(async () => {});
+		const writeFiles = vi.fn<
+			(...args: [Array<{ path: string; content: string | Buffer }>]) => Promise<void>
+		>(async () => {});
+		const workspace = createFilesystemWorkspace(writeFile);
+		if (!workspace.filesystem) throw new Error('Expected test workspace to include a filesystem');
+		workspace.filesystem.writeFiles = writeFiles;
+
+		await setup(workspace, createSetupContext());
+
+		// One batch for the setup files, one for the knowledge base.
+		expect(writeFiles).toHaveBeenCalledTimes(2);
+		expect(writeFiles.mock.calls[0][0].map(({ path }) => path).sort()).toEqual([
+			'/home/daytona/workspace/build.mjs',
+			'/home/daytona/workspace/node-types/index.txt',
+			'/home/daytona/workspace/package.json',
+			'/home/daytona/workspace/tsconfig.json',
+			'/home/daytona/workspace/workflow-diagnostics.mts',
+		]);
+		expect(writeFiles.mock.calls[1][0].length).toBeGreaterThan(0);
+		expect(
+			writeFiles.mock.calls[1][0].every(({ path }) =>
+				path.startsWith('/home/daytona/workspace/knowledge-base/'),
+			),
+		).toBe(true);
+		const singleWrites = writeFile.mock.calls.map(([path]) => path);
+		expect(singleWrites).not.toContain('/home/daytona/workspace/package.json');
+		expect(singleWrites).not.toContain('/home/daytona/workspace/node-types/index.txt');
+	});
+
+	it('skips the initialization marker read when the sandbox was just created', async () => {
+		const runInSandbox: RunInSandboxMock = vi.fn();
+		runInSandbox.mockResolvedValue({ exitCode: 0, stdout: '', stderr: '' });
+		const readFileViaSandbox: ReadFileViaSandboxMock = vi.fn();
+		readFileViaSandbox.mockResolvedValue(null);
+		const setup = loadSetupSandboxWorkspaceWithFsMocks(runInSandbox, readFileViaSandbox);
+		const workspace = createFilesystemWorkspace(vi.fn(async () => {}));
+		workspace.sandbox = { ...workspace.sandbox, createdFreshSandbox: true };
+
+		await expect(setup(workspace, createSetupContext())).resolves.toBe(true);
+
+		const readPaths = readFileViaSandbox.mock.calls.map(([, path]) => path);
+		expect(readPaths).not.toContain('/home/daytona/workspace/.sandbox-initialized');
+	});
+
+	it('reads the initialization marker when the sandbox was reattached', async () => {
+		const runInSandbox: RunInSandboxMock = vi.fn();
+		runInSandbox.mockResolvedValue({ exitCode: 0, stdout: '', stderr: '' });
+		const readFileViaSandbox: ReadFileViaSandboxMock = vi.fn();
+		readFileViaSandbox.mockResolvedValue('2024-01-01T00:00:00.000Z');
+		const setup = loadSetupSandboxWorkspaceWithFsMocks(runInSandbox, readFileViaSandbox);
+		const workspace = createFilesystemWorkspace(vi.fn(async () => {}));
+		workspace.sandbox = { ...workspace.sandbox, createdFreshSandbox: false };
+
+		await expect(setup(workspace, createSetupContext())).resolves.toBe(false);
+	});
+
+	it('always creates src/ and chunks/', async () => {
 		const runInSandbox: RunInSandboxMock =
 			vi.fn<
 				(
@@ -205,7 +552,7 @@ describe('setupSandboxWorkspace', () => {
 		const readFileViaSandbox: ReadFileViaSandboxMock =
 			vi.fn<(...args: [SandboxWorkspace, string]) => Promise<string | null>>();
 		readFileViaSandbox.mockResolvedValue(null);
-		const setupSandboxWorkspace = await loadSetupSandboxWorkspaceWithFsMocks(
+		const setupSandboxWorkspace = loadSetupSandboxWorkspaceWithFsMocks(
 			runInSandbox,
 			readFileViaSandbox,
 		);
@@ -216,19 +563,15 @@ describe('setupSandboxWorkspace', () => {
 			async () => {},
 		);
 
-		// Setup context defaults to an empty workflow list, mirroring a fresh DB.
-		await setupSandboxWorkspace(createLocalWorkspace(writeFile, mkdir), createSetupContext());
+		await setupSandboxWorkspace(createFilesystemWorkspace(writeFile, mkdir), createSetupContext());
 
 		const mkdirPaths = mkdir.mock.calls.map(([path]) => path);
 		expect(mkdirPaths).toEqual(
-			expect.arrayContaining(['/sandbox/src', '/sandbox/chunks', '/sandbox/workflows']),
+			expect.arrayContaining(['/home/daytona/workspace/src', '/home/daytona/workspace/chunks']),
 		);
 	});
 
-	it('never writes examples/ on the local provider even when a bundle is available', async () => {
-		// Local provider is for SDK dev iteration; the agent operates fine without
-		// the curated reference set, so setupSandboxWorkspace must not pay the
-		// per-file/archive write cost here.
+	it('replaces a stale knowledge base in an initialized sandbox', async () => {
 		const runInSandbox: RunInSandboxMock =
 			vi.fn<
 				(
@@ -238,30 +581,41 @@ describe('setupSandboxWorkspace', () => {
 		runInSandbox.mockResolvedValue({ exitCode: 0, stdout: '', stderr: '' });
 		const readFileViaSandbox: ReadFileViaSandboxMock =
 			vi.fn<(...args: [SandboxWorkspace, string]) => Promise<string | null>>();
-		readFileViaSandbox.mockResolvedValue(null);
-		const setupSandboxWorkspace = await loadSetupSandboxWorkspaceWithFsMocks(
+		readFileViaSandbox.mockImplementation(async (_workspace, path) => {
+			await Promise.resolve();
+			if (path === '/sandbox/.sandbox-initialized') {
+				return '2024-01-01T00:00:00.000Z';
+			}
+			return null;
+		});
+		const setupSandboxWorkspace = loadSetupSandboxWorkspaceWithFsMocks(
 			runInSandbox,
 			readFileViaSandbox,
 		);
 		const writeFile = vi.fn<
 			(...args: [string, string | Buffer, { recursive?: boolean }?]) => Promise<void>
-		>(async () => {});
+		>(async () => await Promise.resolve());
+		const readFile = vi.fn(async (path: string) => {
+			if (path === '/sandbox/.sandbox-initialized') {
+				return await Promise.resolve('2024-01-01T00:00:00.000Z');
+			}
+			return await Promise.reject(new Error(`ENOENT: ${path}`));
+		});
 
-		const bundle: BuilderTemplatesBundle = {
-			archive: Buffer.from('opaque-archive-bytes'),
-			version: 'test-sha',
-		};
-		await setupSandboxWorkspace(createLocalWorkspace(writeFile), createSetupContext(bundle));
+		const initialized = await setupSandboxWorkspace(
+			createLocalWorkspace(writeFile, undefined, readFile),
+			createSetupContext(),
+		);
 
+		expect(initialized).toBe(false);
+		expect(installCommandsFrom(runInSandbox)).toEqual([]);
 		const writtenPaths = writeFile.mock.calls.map(([path]) => path);
-		expect(writtenPaths.some((p) => p.includes('/examples/'))).toBe(false);
-		expect(writtenPaths.some((p) => p.endsWith('.templates.tar.gz'))).toBe(false);
-		// `tar` must not be exec'd on the local provider either.
-		const tarInvocations = runInSandbox.mock.calls.filter(([, cmd]) => cmd.includes('tar -xzf'));
-		expect(tarInvocations).toEqual([]);
+		expect(writtenPaths).not.toContain('/sandbox/workflow-diagnostics.mts');
+		expect(writtenPaths).toContain('/sandbox/knowledge-base/.manifest.json');
+		expect(writtenPaths.some((p) => p.includes('/knowledge-base/templates/'))).toBe(false);
 	});
 
-	it('rejects setup file paths that escape the workspace root', async () => {
+	it('reads only the knowledge base manifest when the prebaked bundle matches', async () => {
 		const runInSandbox: RunInSandboxMock =
 			vi.fn<
 				(
@@ -272,25 +626,88 @@ describe('setupSandboxWorkspace', () => {
 		const readFileViaSandbox: ReadFileViaSandboxMock =
 			vi.fn<(...args: [SandboxWorkspace, string]) => Promise<string | null>>();
 		readFileViaSandbox.mockResolvedValue(null);
-		const setupSandboxWorkspace = await loadSetupSandboxWorkspaceWithFsMocks(
+		const setupSandboxWorkspace = loadSetupSandboxWorkspaceWithFsMocks(
 			runInSandbox,
 			readFileViaSandbox,
 		);
+		const context = createSetupContext();
+		const knowledgeBase = await buildKnowledgeBaseWorkspaceBundle({
+			root: '/sandbox',
+			logger: context.logger,
+		});
+		const files = new Map(knowledgeBase.files);
+		files.set('/sandbox/.sandbox-initialized', '2024-01-01T00:00:00.000Z');
 		const writeFile = vi.fn<
 			(...args: [string, string | Buffer, { recursive?: boolean }?]) => Promise<void>
-		>(async () => {});
-		const context = createSetupContext();
-		const workflowService = context.workflowService as unknown as {
-			list: Mock<(...args: [{ limit: number }]) => Promise<Array<{ id: string }>>>;
-			get: Mock<(...args: [string]) => Promise<Record<string, unknown>>>;
-		};
-		workflowService.list.mockResolvedValue([{ id: '../escape' }]);
-		workflowService.get.mockResolvedValue({ id: '../escape' });
+		>(async () => await Promise.resolve());
+		const readFile = vi.fn(async (path: string) => {
+			const content = files.get(path);
+			if (content === undefined) return await Promise.reject(new Error(`ENOENT: ${path}`));
+			return await Promise.resolve(content);
+		});
+		const verifiedBundles = new Map<string, string>();
 
-		await expect(setupSandboxWorkspace(createLocalWorkspace(writeFile), context)).rejects.toThrow(
-			'Sandbox workspace setup failed during write-workspace-files',
+		const initialized = await setupSandboxWorkspace(
+			createLocalWorkspace(writeFile, undefined, readFile),
+			context,
+			{ verifiedBundles },
 		);
+
+		expect(initialized).toBe(false);
+		expect(readFile.mock.calls.map(([path]) => path)).toEqual([
+			'/sandbox/.sandbox-initialized',
+			knowledgeBase.manifestPath,
+		]);
+		expect(writeFile).not.toHaveBeenCalled();
+		expect(verifiedBundles.get(knowledgeBase.manifestPath)).toBe(knowledgeBase.contentHash);
 	});
+
+	it.each(['mkdir', 'writeFile'])(
+		'returns setup failure while another %s operation is pending',
+		async (operation) => {
+			const slowOperation = createDeferredPromise();
+			const error = new Error('first operation failed');
+			const runInSandbox: RunInSandboxMock = vi.fn();
+			runInSandbox.mockRejectedValue(error);
+			const readFileViaSandbox: ReadFileViaSandboxMock = vi.fn();
+			readFileViaSandbox.mockResolvedValue(null);
+			const setup = loadSetupSandboxWorkspaceWithFsMocks(runInSandbox, readFileViaSandbox);
+			const writeFile = vi.fn<
+				(...args: [string, string | Buffer, { recursive?: boolean }?]) => Promise<void>
+			>(async (path) => {
+				if (operation !== 'writeFile') return;
+				if (path.endsWith('/package.json')) throw error;
+				if (path.endsWith('/tsconfig.json')) await slowOperation.promise;
+			});
+			const mkdir = vi.fn<(...args: [string, { recursive?: boolean }?]) => Promise<void>>(
+				async (path) => {
+					if (operation !== 'mkdir') return;
+					if (path.endsWith('/src')) throw error;
+					if (path.endsWith('/chunks')) await slowOperation.promise;
+				},
+			);
+			let rejected = false;
+			const outcome = setup(
+				createFilesystemWorkspace(writeFile, mkdir),
+				createSetupContext(),
+			).catch((failure: unknown) => {
+				rejected = true;
+				return failure;
+			});
+			try {
+				await vi.waitFor(() => expect(rejected).toBe(true));
+				expect(await outcome).toMatchObject({ step: 'write-workspace-files' });
+				if (operation === 'mkdir') {
+					expect(mkdir.mock.calls.some(([path]) => path.endsWith('/chunks'))).toBe(true);
+				} else {
+					expect(writeFile.mock.calls.some(([path]) => path.endsWith('/tsconfig.json'))).toBe(true);
+				}
+			} finally {
+				slowOperation.resolve();
+				await outcome;
+			}
+		},
+	);
 
 	it('does not write the initialized marker when npm install fails', async () => {
 		const runInSandbox: RunInSandboxMock =
@@ -303,7 +720,7 @@ describe('setupSandboxWorkspace', () => {
 		const readFileViaSandbox: ReadFileViaSandboxMock =
 			vi.fn<(...args: [SandboxWorkspace, string]) => Promise<string | null>>();
 		readFileViaSandbox.mockResolvedValue(null);
-		const setupSandboxWorkspace = await loadSetupSandboxWorkspaceWithFsMocks(
+		const setupSandboxWorkspace = loadSetupSandboxWorkspaceWithFsMocks(
 			runInSandbox,
 			readFileViaSandbox,
 		);
@@ -312,17 +729,17 @@ describe('setupSandboxWorkspace', () => {
 		>(async () => {});
 
 		await expect(
-			setupSandboxWorkspace(createLocalWorkspace(writeFile), createSetupContext()),
+			setupSandboxWorkspace(createFilesystemWorkspace(writeFile), createSetupContext()),
 		).rejects.toThrow('Sandbox npm install failed');
 
 		expect(writeFile.mock.calls).not.toContainEqual([
-			'/sandbox/.sandbox-initialized',
+			'/home/daytona/workspace/.sandbox-initialized',
 			expect.any(String),
 			{ recursive: true },
 		]);
 	});
 
-	it('uses command fallback when a filesystem marker write fails', async () => {
+	it('installs from the npm cache on the Daytona provider', async () => {
 		const runInSandbox: RunInSandboxMock =
 			vi.fn<
 				(
@@ -333,29 +750,57 @@ describe('setupSandboxWorkspace', () => {
 		const readFileViaSandbox: ReadFileViaSandboxMock =
 			vi.fn<(...args: [SandboxWorkspace, string]) => Promise<string | null>>();
 		readFileViaSandbox.mockResolvedValue(null);
-		const setupSandboxWorkspace = await loadSetupSandboxWorkspaceWithFsMocks(
+		const setupSandboxWorkspace = loadSetupSandboxWorkspaceWithFsMocks(
 			runInSandbox,
 			readFileViaSandbox,
 		);
-		const writeFile = vi
-			.fn<(...args: [string, string | Buffer, { recursive?: boolean }?]) => Promise<void>>()
-			.mockImplementation(async (path) => {
-				await Promise.resolve();
-				if (path === '/sandbox/.sandbox-initialized') {
-					throw new Error('primary write failed');
-				}
-			});
+		const writeFile = vi.fn<
+			(...args: [string, string | Buffer, { recursive?: boolean }?]) => Promise<void>
+		>(async () => {});
 
-		await expect(
-			setupSandboxWorkspace(createLocalWorkspace(writeFile), createSetupContext()),
-		).resolves.toBe(true);
+		await setupSandboxWorkspace(
+			createFilesystemWorkspace(writeFile, undefined, 'daytona'),
+			createSetupContext(),
+		);
 
-		expect(
-			runInSandbox.mock.calls.some(([, command]) => command.includes('.sandbox-initialized')),
-		).toBe(true);
+		// The snapshot bake runs the same pinned package.json, so the cached packument
+		// always resolves the pinned SDK version.
+		expect(installCommandsFrom(runInSandbox)).toEqual([
+			'npm install --ignore-scripts --no-audit --no-fund --prefer-offline',
+		]);
 	});
 
-	it('includes the failing setup step when marker fallback fails', async () => {
+	it('refreshes registry metadata on the n8n-sandbox provider', async () => {
+		const runInSandbox: RunInSandboxMock =
+			vi.fn<
+				(
+					...args: [SandboxWorkspace, string, string?]
+				) => Promise<{ exitCode: number; stdout: string; stderr: string }>
+			>();
+		runInSandbox.mockResolvedValue({ exitCode: 0, stdout: '', stderr: '' });
+		const readFileViaSandbox: ReadFileViaSandboxMock =
+			vi.fn<(...args: [SandboxWorkspace, string]) => Promise<string | null>>();
+		readFileViaSandbox.mockResolvedValue(null);
+		const setupSandboxWorkspace = loadSetupSandboxWorkspaceWithFsMocks(
+			runInSandbox,
+			readFileViaSandbox,
+		);
+		const writeFile = vi.fn<
+			(...args: [string, string | Buffer, { recursive?: boolean }?]) => Promise<void>
+		>(async () => {});
+
+		await setupSandboxWorkspace(
+			createFilesystemWorkspace(writeFile, undefined, 'n8n-sandbox'),
+			createSetupContext(),
+		);
+
+		// The image cache can lag the pinned SDK version, so revalidate up front.
+		expect(installCommandsFrom(runInSandbox)).toEqual([
+			'npm install --ignore-scripts --no-audit --no-fund --prefer-online',
+		]);
+	});
+
+	it('does not retry the install on a provider that already refreshes metadata', async () => {
 		const runInSandbox: RunInSandboxMock =
 			vi.fn<
 				(
@@ -364,52 +809,146 @@ describe('setupSandboxWorkspace', () => {
 			>();
 		runInSandbox.mockImplementation(async (_workspace, command) => {
 			await Promise.resolve();
-			return command.includes('.sandbox-initialized')
-				? { exitCode: 1, stdout: '', stderr: 'fallback failed' }
-				: { exitCode: 0, stdout: '', stderr: '' };
+			if (command.startsWith('npm install')) {
+				return { exitCode: 1, stdout: '', stderr: 'npm error code ETARGET' };
+			}
+			return { exitCode: 0, stdout: '', stderr: '' };
 		});
 		const readFileViaSandbox: ReadFileViaSandboxMock =
 			vi.fn<(...args: [SandboxWorkspace, string]) => Promise<string | null>>();
 		readFileViaSandbox.mockResolvedValue(null);
-		const setupSandboxWorkspace = await loadSetupSandboxWorkspaceWithFsMocks(
+		const setupSandboxWorkspace = loadSetupSandboxWorkspaceWithFsMocks(
 			runInSandbox,
 			readFileViaSandbox,
 		);
-		const writeFile = vi
-			.fn<(...args: [string, string | Buffer, { recursive?: boolean }?]) => Promise<void>>()
-			.mockImplementation(async (path) => {
-				await Promise.resolve();
-				if (path === '/sandbox/.sandbox-initialized') {
-					throw new Error('primary write failed');
-				}
-			});
+		const writeFile = vi.fn<
+			(...args: [string, string | Buffer, { recursive?: boolean }?]) => Promise<void>
+		>(async () => {});
 
-		const error = await setupSandboxWorkspace(
-			createLocalWorkspace(writeFile),
-			createSetupContext(),
-		).catch((caught: unknown) => caught);
+		await expect(
+			setupSandboxWorkspace(
+				createFilesystemWorkspace(writeFile, undefined, 'n8n-sandbox'),
+				createSetupContext(),
+			),
+		).rejects.toThrow('Sandbox npm install failed');
 
-		expect(error).toBeInstanceOf(Error);
-		expect((error as Error).message).toContain(
-			'Sandbox workspace setup failed during write-initialization-marker',
-		);
-		expect((error as Error).message).toContain(
-			'Failed to write sandbox workspace file "/sandbox/.sandbox-initialized"',
-		);
-		expect((error as Error).message).toContain('primary write failed');
-		expect((error as Error).message).toContain('command fallback failed');
+		expect(installCommandsFrom(runInSandbox)).toEqual([
+			'npm install --ignore-scripts --no-audit --no-fund --prefer-online',
+		]);
 	});
 
-	it('retries packing the workspace SDK after a null pack result', async () => {
-		const originalLinkSdk = process.env.N8N_INSTANCE_AI_SANDBOX_LINK_SDK;
-		process.env.N8N_INSTANCE_AI_SANDBOX_LINK_SDK = '1';
-		const tarball = Buffer.from('sdk');
-		const packWorkspaceSdk = vi.fn().mockResolvedValueOnce(null).mockResolvedValueOnce({
-			filename: 'workflow-sdk.tgz',
-			tarball,
-			version: '1.0.0',
-			sdkPath: '/host/sdk',
+	it('retries npm install with fresh registry metadata when the cached install fails', async () => {
+		const runInSandbox: RunInSandboxMock =
+			vi.fn<
+				(
+					...args: [SandboxWorkspace, string, string?]
+				) => Promise<{ exitCode: number; stdout: string; stderr: string }>
+			>();
+		// Only the cache-first attempt fails, the way a packument too old to resolve the
+		// pinned SDK version does.
+		runInSandbox.mockImplementation(async (_workspace, command) => {
+			await Promise.resolve();
+			if (command.startsWith('npm install') && command.includes('--prefer-offline')) {
+				return { exitCode: 1, stdout: '', stderr: 'npm error code ETARGET' };
+			}
+			return { exitCode: 0, stdout: '', stderr: '' };
 		});
+		const readFileViaSandbox: ReadFileViaSandboxMock =
+			vi.fn<(...args: [SandboxWorkspace, string]) => Promise<string | null>>();
+		readFileViaSandbox.mockResolvedValue(null);
+		const setupSandboxWorkspace = loadSetupSandboxWorkspaceWithFsMocks(
+			runInSandbox,
+			readFileViaSandbox,
+		);
+		const writeFile = vi.fn<
+			(...args: [string, string | Buffer, { recursive?: boolean }?]) => Promise<void>
+		>(async () => {});
+
+		const initialized = await setupSandboxWorkspace(
+			createFilesystemWorkspace(writeFile),
+			createSetupContext(),
+		);
+
+		expect(initialized).toBe(true);
+		expect(installCommandsFrom(runInSandbox)).toEqual([
+			'npm install --ignore-scripts --no-audit --no-fund --prefer-offline',
+			'npm install --ignore-scripts --no-audit --no-fund --prefer-online',
+		]);
+		const retriedCommand = runInSandbox.mock.calls
+			.map(([, command]) => command)
+			.findLast((command) => command.startsWith('npm install'));
+		expect(retriedCommand).toContain('.sandbox-initialized');
+	});
+
+	it('does not retry the install when the step budget is already spent', async () => {
+		let clock = 0;
+		vi.spyOn(Date, 'now').mockImplementation(() => clock);
+		const runInSandbox: RunInSandboxMock =
+			vi.fn<
+				(
+					...args: [SandboxWorkspace, string, string?]
+				) => Promise<{ exitCode: number; stdout: string; stderr: string }>
+			>();
+		// The sandbox terminates a command at its own timeout and reports that as a
+		// non-zero exit code, so a timed-out attempt looks the same as a failed one.
+		runInSandbox.mockImplementation(async (_workspace, command) => {
+			await Promise.resolve();
+			if (command.startsWith('npm install')) {
+				clock += 180_000;
+				return { exitCode: 124, stdout: '', stderr: 'command timed out' };
+			}
+			return { exitCode: 0, stdout: '', stderr: '' };
+		});
+		const readFileViaSandbox: ReadFileViaSandboxMock =
+			vi.fn<(...args: [SandboxWorkspace, string]) => Promise<string | null>>();
+		readFileViaSandbox.mockResolvedValue(null);
+		const setupSandboxWorkspace = loadSetupSandboxWorkspaceWithFsMocks(
+			runInSandbox,
+			readFileViaSandbox,
+		);
+		const writeFile = vi.fn<
+			(...args: [string, string | Buffer, { recursive?: boolean }?]) => Promise<void>
+		>(async () => {});
+
+		await expect(
+			setupSandboxWorkspace(createFilesystemWorkspace(writeFile), createSetupContext()),
+		).rejects.toThrow('Sandbox npm install failed');
+
+		expect(installCommandsFrom(runInSandbox)).toEqual([
+			'npm install --ignore-scripts --no-audit --no-fund --prefer-offline',
+		]);
+	});
+
+	it('retries packing linked workspace packages after a null pack result', async () => {
+		const utilsTarball = Buffer.from('utils');
+		const workflowTarball = Buffer.from('workflow');
+		const sdkTarball = Buffer.from('sdk');
+		const packSandboxLinkedWorkspacePackages = vi
+			.fn()
+			.mockResolvedValueOnce(null)
+			.mockResolvedValueOnce([
+				{
+					filename: 'n8n-utils.tgz',
+					tarball: utilsTarball,
+					version: '1.41.0',
+					packageName: '@n8n/utils',
+					packagePath: '/host/utils',
+				},
+				{
+					filename: 'n8n-workflow.tgz',
+					tarball: workflowTarball,
+					version: '2.32.0',
+					packageName: 'n8n-workflow',
+					packagePath: '/host/workflow',
+				},
+				{
+					filename: 'workflow-sdk.tgz',
+					tarball: sdkTarball,
+					version: '1.0.0',
+					packageName: '@n8n/workflow-sdk',
+					packagePath: '/host/sdk',
+				},
+			]);
 		const runInSandbox: RunInSandboxMock =
 			vi.fn<
 				(
@@ -418,7 +957,7 @@ describe('setupSandboxWorkspace', () => {
 			>();
 		runInSandbox.mockResolvedValue({ exitCode: 0, stdout: '', stderr: '' });
 		const linkWorkspaceSdkIfEnabled = await loadLinkWorkspaceSdkWithMocks(
-			packWorkspaceSdk,
+			packSandboxLinkedWorkspacePackages,
 			runInSandbox,
 		);
 		const writeFile = vi.fn<(...args: [string, Buffer, { recursive?: boolean }?]) => Promise<void>>(
@@ -429,312 +968,161 @@ describe('setupSandboxWorkspace', () => {
 				provider: 'daytona',
 				writeFile,
 			},
+			sandbox: {
+				executeCommand: vi.fn().mockResolvedValue({
+					exitCode: 0,
+					stdout: '',
+					stderr: '',
+				}),
+			},
 		} as unknown as SandboxWorkspace;
 
-		try {
-			await expect(linkWorkspaceSdkIfEnabled(workspace, '/workspace')).rejects.toThrow(
-				'workspace SDK could not be packed',
-			);
-			await linkWorkspaceSdkIfEnabled(workspace, '/workspace');
-		} finally {
-			if (originalLinkSdk === undefined) {
-				delete process.env.N8N_INSTANCE_AI_SANDBOX_LINK_SDK;
-			} else {
-				process.env.N8N_INSTANCE_AI_SANDBOX_LINK_SDK = originalLinkSdk;
-			}
-		}
+		const logger = { error: vi.fn(), info: vi.fn(), warn: vi.fn(), debug: vi.fn() };
+		await expect(linkWorkspaceSdkIfEnabled(workspace, '/workspace', logger)).rejects.toThrow(
+			'workspace packages could not be packed',
+		);
+		await linkWorkspaceSdkIfEnabled(workspace, '/workspace', logger);
 
-		expect(packWorkspaceSdk).toHaveBeenCalledTimes(2);
-		expect(writeFile).toHaveBeenCalledWith('/workspace/workflow-sdk.tgz', tarball, {
+		expect(packSandboxLinkedWorkspacePackages).toHaveBeenCalledTimes(2);
+		expect(writeFile).toHaveBeenCalledWith('/workspace/n8n-utils.tgz', utilsTarball, {
 			recursive: true,
 		});
-	});
-});
-
-describe('getWorkspaceRoot', () => {
-	it('uses the resolved filesystem base path for lazy local workspaces', async () => {
-		let initialized = false;
-		const executeCommand = vi.fn();
-		const init = vi.fn<(...args: []) => Promise<void>>(async () => {
-			await Promise.resolve();
-			initialized = true;
+		expect(writeFile).toHaveBeenCalledWith('/workspace/n8n-workflow.tgz', workflowTarball, {
+			recursive: true,
 		});
-		const workspace = {
-			filesystem: {
-				provider: 'lazy',
-				get basePath() {
-					return initialized ? '/sandbox' : undefined;
-				},
-				init,
-				writeFile: vi.fn(),
-				mkdir: vi.fn(),
-			},
-			sandbox: {
-				executeCommand,
-			},
-		} as unknown as SandboxWorkspace;
-
-		await expect(getWorkspaceRoot(workspace)).resolves.toBe('/sandbox');
-
-		expect(init).toHaveBeenCalledTimes(1);
-		expect(executeCommand).not.toHaveBeenCalled();
-	});
-});
-
-describe('writeCuratedExamples', () => {
-	afterEach(() => {
-		vi.doUnmock('../sandbox-fs');
-		vi.resetModules();
+		expect(writeFile).toHaveBeenCalledWith('/workspace/workflow-sdk.tgz', sdkTarball, {
+			recursive: true,
+		});
+		expect(runInSandbox).toHaveBeenCalledWith(
+			workspace,
+			expect.stringContaining(
+				"npm install '/workspace/n8n-utils.tgz' '/workspace/n8n-workflow.tgz' '/workspace/workflow-sdk.tgz'",
+			),
+			'/workspace',
+		);
 	});
 
-	type WriteCuratedExamples = (
-		workspace: SandboxWorkspace,
-		bundle: BuilderTemplatesBundle | null,
-		logger?: { debug?: Mock; warn?: Mock },
-	) => Promise<void>;
-
-	type FsMocks = {
-		runInSandbox: RunInSandboxMock;
-		writeFileViaSandbox: Mock<
-			(...args: [SandboxWorkspace, string, string | Buffer]) => Promise<void>
-		>;
-	};
-
-	async function loadWriteCuratedExamples(): Promise<{ fn: WriteCuratedExamples; fs: FsMocks }> {
-		const runInSandbox: RunInSandboxMock =
-			vi.fn<
+	it('reports the install output when the tarball install fails', async () => {
+		const packSandboxLinkedWorkspacePackages = vi.fn().mockResolvedValue([
+			{
+				filename: 'workflow-sdk.tgz',
+				tarball: Buffer.from('sdk'),
+				version: '1.0.0',
+				packageName: '@n8n/workflow-sdk',
+				packagePath: '/host/sdk',
+			},
+		]);
+		const npmError = 'npm error notarget No matching version found for nanoid@3.3.18.';
+		const runInSandbox: RunInSandboxMock = vi
+			.fn<
 				(
 					...args: [SandboxWorkspace, string, string?]
 				) => Promise<{ exitCode: number; stdout: string; stderr: string }>
-			>();
-		runInSandbox.mockResolvedValue({ exitCode: 0, stdout: '', stderr: '' });
-		const writeFileViaSandbox = vi.fn<
-			(...args: [SandboxWorkspace, string, string | Buffer]) => Promise<void>
-		>(async () => {});
-		vi.resetModules();
-		vi.doMock('../sandbox-fs', () => ({
+			>()
+			// Daytona returns all command output in stdout.
+			.mockResolvedValue({ exitCode: 1, stdout: npmError, stderr: '' });
+		const linkWorkspaceSdkIfEnabled = await loadLinkWorkspaceSdkWithMocks(
+			packSandboxLinkedWorkspacePackages,
 			runInSandbox,
-			readFileViaSandbox: vi.fn().mockResolvedValue(null),
-			writeFileViaSandbox,
-			escapeSingleQuotes: (value: string) => value.replace(/'/g, "'\\''"),
-		}));
-
-		const loaded = (await import('../sandbox-setup')) as {
-			writeCuratedExamples: WriteCuratedExamples;
-		};
-		return { fn: loaded.writeCuratedExamples, fs: { runInSandbox, writeFileViaSandbox } };
-	}
-
-	function makeDaytonaWorkspace() {
-		const filesystem = {
-			provider: 'daytona' as const,
-			writeFile: vi.fn<(...args: [string, Buffer, { recursive?: boolean }?]) => Promise<void>>(
-				async () => {},
-			),
-			mkdir: vi.fn<(...args: [string, { recursive?: boolean }?]) => Promise<void>>(async () => {}),
-		};
-		const workspace = { filesystem } as unknown as SandboxWorkspace;
-		return { workspace, filesystem };
-	}
-
-	function makeShellOnlyWorkspace(): SandboxWorkspace {
-		// No filesystem property → forces the writeFileViaSandbox fallback.
-		return {} as unknown as SandboxWorkspace;
-	}
-
-	type TarEntry = {
-		name: string;
-		content?: string;
-		typeFlag?: string;
-		linkName?: string;
-	};
-
-	function makeTarGz(entries: TarEntry[]): Buffer {
-		const blocks: Buffer[] = [];
-		for (const entry of entries) {
-			const content = Buffer.from(entry.content ?? '', 'utf-8');
-			const typeFlag = entry.typeFlag ?? '0';
-			const size = typeFlag === '0' ? content.byteLength : 0;
-			const header = Buffer.alloc(512);
-
-			header.write(entry.name, 0, 100, 'utf-8');
-			writeTarOctal(header, 100, 8, 0o644);
-			writeTarOctal(header, 108, 8, 0);
-			writeTarOctal(header, 116, 8, 0);
-			writeTarOctal(header, 124, 12, size);
-			writeTarOctal(header, 136, 12, 0);
-			header.fill(0x20, 148, 156);
-			header.write(typeFlag, 156, 1, 'ascii');
-			if (entry.linkName) header.write(entry.linkName, 157, 100, 'utf-8');
-			header.write('ustar', 257, 5, 'ascii');
-			header.write('00', 263, 2, 'ascii');
-
-			const checksum = header.reduce((sum, byte) => sum + byte, 0);
-			writeTarChecksum(header, checksum);
-			blocks.push(header);
-
-			if (size > 0) {
-				blocks.push(content);
-				const padding = (512 - (size % 512)) % 512;
-				if (padding > 0) blocks.push(Buffer.alloc(padding));
-			}
-		}
-		blocks.push(Buffer.alloc(1024));
-		return gzipSync(Buffer.concat(blocks));
-	}
-
-	function writeTarOctal(buffer: Buffer, offset: number, length: number, value: number): void {
-		const octal = value
-			.toString(8)
-			.padStart(length - 1, '0')
-			.slice(-(length - 1));
-		buffer.write(octal, offset, length - 1, 'ascii');
-		buffer[offset + length - 1] = 0;
-	}
-
-	function writeTarChecksum(buffer: Buffer, checksum: number): void {
-		const octal = checksum.toString(8).padStart(6, '0').slice(-6);
-		buffer.write(octal, 148, 6, 'ascii');
-		buffer[154] = 0;
-		buffer[155] = 0x20;
-	}
-
-	const ARCHIVE = makeTarGz([
-		{ name: 'index.txt', content: 'slack-daily-summary.ts | Daily Slack' },
-		{ name: 'slack-daily-summary.ts', content: 'export default {};' },
-	]);
-
-	it('writes the archive and runs tar on a non-local provider', async () => {
-		const { fn, fs } = await loadWriteCuratedExamples();
-		const { workspace, filesystem } = makeDaytonaWorkspace();
-
-		await fn(workspace, { archive: ARCHIVE, version: '"v1"' });
-
-		// Filesystem path: mkdir for examples/, then writeFile for the archive.
-		expect(filesystem.mkdir).toHaveBeenCalledWith(expect.stringContaining('/examples'), {
-			recursive: true,
-		});
-		expect(filesystem.writeFile).toHaveBeenCalledWith(
-			expect.stringMatching(/\.templates\.tar\.gz$/),
-			ARCHIVE,
-			{ recursive: true },
 		);
-
-		// tar exec runs exactly once with extract + rm in one shell expression.
-		const tarCalls = fs.runInSandbox.mock.calls.filter(([, cmd]) => cmd.includes('tar -xzf'));
-		expect(tarCalls).toHaveLength(1);
-		expect(tarCalls[0][1]).toMatch(/tar -xzf .* -C .* rm -f .*/);
-		// `status` is a read-only builtin in zsh — assigning to it would
-		// silently drop tar's exit code. Use any other name.
-		expect(tarCalls[0][1]).not.toMatch(/\bstatus=\$\?/);
-	});
-
-	it('falls back to shell writes when the workspace has no filesystem', async () => {
-		const { fn, fs } = await loadWriteCuratedExamples();
-		const workspace = makeShellOnlyWorkspace();
-
-		await fn(workspace, { archive: ARCHIVE, version: '"v1"' });
-
-		// mkdir is exec'd, then archive written via writeFileViaSandbox, then tar.
-		const mkdirCalls = fs.runInSandbox.mock.calls.filter(([, cmd]) => cmd.startsWith('mkdir -p'));
-		expect(mkdirCalls).toHaveLength(1);
-
-		expect(fs.writeFileViaSandbox).toHaveBeenCalledWith(
-			workspace,
-			expect.stringMatching(/\.templates\.tar\.gz$/),
-			ARCHIVE,
-		);
-
-		const tarCalls = fs.runInSandbox.mock.calls.filter(([, cmd]) => cmd.includes('tar -xzf'));
-		expect(tarCalls).toHaveLength(1);
-	});
-
-	it('warns and continues when tar exits non-zero', async () => {
-		const { fn, fs } = await loadWriteCuratedExamples();
-		fs.runInSandbox.mockImplementation(async (_, cmd) => {
-			const stderr = cmd.includes('tar -xzf') ? 'tar: bad archive' : '';
-			const exitCode = cmd.includes('tar -xzf') ? 1 : 0;
-			return await Promise.resolve({ exitCode, stdout: '', stderr });
-		});
-		const { workspace } = makeDaytonaWorkspace();
-		const logger = { debug: vi.fn(), warn: vi.fn() };
-
-		// Must not throw.
-		await fn(workspace, { archive: ARCHIVE, version: '"v1"' }, logger);
-
-		expect(logger.warn).toHaveBeenCalledWith(
-			expect.stringContaining('failed to extract'),
-			expect.objectContaining({ stderr: 'tar: bad archive' }),
-		);
-	});
-
-	it.each<[string, Buffer]>([
-		['absolute path', makeTarGz([{ name: '/escape.ts', content: 'x' }])],
-		['parent traversal', makeTarGz([{ name: '../escape.ts', content: 'x' }])],
-		['nested path', makeTarGz([{ name: 'nested/template.ts', content: 'x' }])],
-		['symlink entry', makeTarGz([{ name: 'link.ts', typeFlag: '2', linkName: 'target.ts' }])],
-		['hardlink entry', makeTarGz([{ name: 'link.ts', typeFlag: '1', linkName: 'target.ts' }])],
-		['malformed gzip', Buffer.from('not-a-gzip-archive')],
-	])('rejects an archive with %s before writing it', async (_label, archive) => {
-		const { fn, fs } = await loadWriteCuratedExamples();
-		const { workspace, filesystem } = makeDaytonaWorkspace();
-		const logger = { debug: vi.fn(), warn: vi.fn() };
-
-		await fn(workspace, { archive, version: '"v1"' }, logger);
-
-		expect(logger.warn).toHaveBeenCalledWith(
-			expect.stringContaining('rejected curated examples archive'),
-			expect.objectContaining({ archiveVersion: '"v1"' }),
-		);
-		expect(filesystem.mkdir).not.toHaveBeenCalled();
-		expect(filesystem.writeFile).not.toHaveBeenCalled();
-		expect(fs.runInSandbox).not.toHaveBeenCalled();
-	});
-
-	it('no-ops when bundle.archive is null', async () => {
-		const { fn, fs } = await loadWriteCuratedExamples();
-		const { workspace, filesystem } = makeDaytonaWorkspace();
-
-		await fn(workspace, { archive: null, version: null });
-
-		expect(filesystem.writeFile).not.toHaveBeenCalled();
-		expect(fs.runInSandbox).not.toHaveBeenCalled();
-	});
-
-	it('no-ops when bundle is null', async () => {
-		const { fn, fs } = await loadWriteCuratedExamples();
-		const { workspace, filesystem } = makeDaytonaWorkspace();
-
-		await fn(workspace, null);
-
-		expect(filesystem.writeFile).not.toHaveBeenCalled();
-		expect(fs.runInSandbox).not.toHaveBeenCalled();
-	});
-
-	it('skips the local provider even with a non-empty bundle', async () => {
-		const { fn, fs } = await loadWriteCuratedExamples();
-		const writeFile = vi.fn<
-			(...args: [string, string | Buffer, { recursive?: boolean }?]) => Promise<void>
-		>(async () => {});
 		const workspace = {
-			filesystem: {
-				provider: 'local',
-				basePath: '/sandbox',
-				writeFile,
-				mkdir: vi.fn<(...args: [string, { recursive?: boolean }?]) => Promise<void>>(
-					async () => {},
-				),
-			},
+			filesystem: { provider: 'daytona', writeFile: vi.fn(async () => {}) },
+			sandbox: {},
 		} as unknown as SandboxWorkspace;
+		const logger = { error: vi.fn(), info: vi.fn(), warn: vi.fn(), debug: vi.fn() };
 
-		await fn(workspace, { archive: ARCHIVE, version: '"v1"' });
+		await expect(linkWorkspaceSdkIfEnabled(workspace, '/workspace', logger)).rejects.toThrow(
+			`Failed to install workspace package tarballs (exit code 1): ${npmError}`,
+		);
+		expect(logger.error).toHaveBeenCalledWith(
+			'Failed to link workspace packages into sandbox',
+			expect.objectContaining({
+				exitCode: 1,
+				command: expect.stringContaining(
+					"npm install '/workspace/workflow-sdk.tgz' --no-save --force",
+				),
+				output: npmError,
+			}),
+		);
+	});
 
-		expect(writeFile).not.toHaveBeenCalled();
-		expect(fs.runInSandbox).not.toHaveBeenCalled();
+	it('keeps the end of long install output with stderr last', async () => {
+		const packSandboxLinkedWorkspacePackages = vi.fn().mockResolvedValue([
+			{
+				filename: 'workflow-sdk.tgz',
+				tarball: Buffer.from('sdk'),
+				version: '1.0.0',
+				packageName: '@n8n/workflow-sdk',
+				packagePath: '/host/sdk',
+			},
+		]);
+		const stdout = 'npm http fetch GET 200 https://registry.npmjs.org/pkg\n'.repeat(200);
+		const stderr = 'npm error notarget No matching version found for nanoid@3.3.18.';
+		const runInSandbox: RunInSandboxMock = vi
+			.fn<
+				(
+					...args: [SandboxWorkspace, string, string?]
+				) => Promise<{ exitCode: number; stdout: string; stderr: string }>
+			>()
+			.mockResolvedValue({ exitCode: 1, stdout, stderr });
+		const linkWorkspaceSdkIfEnabled = await loadLinkWorkspaceSdkWithMocks(
+			packSandboxLinkedWorkspacePackages,
+			runInSandbox,
+		);
+		const workspace = {
+			filesystem: { provider: 'local', writeFile: vi.fn(async () => {}) },
+			sandbox: {},
+		} as unknown as SandboxWorkspace;
+		const logger = { error: vi.fn(), info: vi.fn(), warn: vi.fn(), debug: vi.fn() };
+
+		await expect(linkWorkspaceSdkIfEnabled(workspace, '/workspace', logger)).rejects.toThrow(
+			stderr,
+		);
+		const { output } = logger.error.mock.calls[0][1] as { output: string };
+		const expectedTail = `${stdout}\n${stderr}`.trim().slice(-4000);
+		expect(output).toBe(`…${expectedTail}`);
+	});
+});
+
+describe('isSandboxWorkspaceInitialized', () => {
+	function workspaceWithFiles(files: Map<string, string>) {
+		const readFileViaSandbox: ReadFileViaSandboxMock =
+			vi.fn<(...args: [SandboxWorkspace, string]) => Promise<string | null>>();
+		readFileViaSandbox.mockResolvedValue(null);
+		loadSetupSandboxWorkspaceWithFsMocks(vi.fn(), readFileViaSandbox);
+		const readFile = vi.fn(async (path: string) => {
+			const content = files.get(path);
+			if (content === undefined) return await Promise.reject(new Error(`ENOENT: ${path}`));
+			return await Promise.resolve(content);
+		});
+		return createLocalWorkspace(vi.fn(), undefined, readFile);
+	}
+
+	it('returns true when the setup marker exists', async () => {
+		const workspace = workspaceWithFiles(
+			new Map([['/sandbox/.sandbox-initialized', '2024-01-01T00:00:00.000Z']]),
+		);
+
+		await expect(isSandboxWorkspaceInitialized(workspace)).resolves.toBe(true);
+	});
+
+	it('returns false when the setup marker is missing', async () => {
+		const workspace = workspaceWithFiles(new Map());
+
+		await expect(isSandboxWorkspaceInitialized(workspace)).resolves.toBe(false);
 	});
 });
 
 describe('formatNodeCatalogLine', () => {
+	let formatNodeCatalogLine: FormatNodeCatalogLine;
+
+	beforeAll(async () => {
+		vi.doUnmock('../sandbox-fs');
+		packWorkspaceSdkMockState.isEnabled = false;
+		vi.resetModules();
+		({ formatNodeCatalogLine } = await import('../sandbox-setup.js'));
+	});
+
 	it('should format a basic node with a string version', () => {
 		const node: SearchableNodeDescription = {
 			name: 'n8n-nodes-base.httpRequest',

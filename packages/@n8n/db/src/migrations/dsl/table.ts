@@ -1,6 +1,6 @@
 import type { Driver, TableForeignKeyOptions, TableIndexOptions, QueryRunner } from '@n8n/typeorm';
 import { Table, TableCheck, TableColumn, TableForeignKey, TableUnique } from '@n8n/typeorm';
-import { UnexpectedError } from 'n8n-workflow';
+import { UnexpectedError } from '@n8n/errors';
 import LazyPromise from 'p-lazy';
 
 import { Column } from './column';
@@ -152,6 +152,7 @@ export class DropTable extends TableOperation {
 	}
 }
 
+/** SQLite: TypeORM recreates the table internally — beware CASCADE FK data loss. */
 export class AddColumns extends TableOperation {
 	constructor(
 		tableName: string,
@@ -179,6 +180,7 @@ export class AddColumns extends TableOperation {
 	}
 }
 
+/** SQLite: TypeORM recreates the table internally — beware CASCADE FK data loss. */
 export class DropColumns extends TableOperation {
 	constructor(
 		tableName: string,
@@ -233,6 +235,7 @@ export class DropForeignKey extends ForeignKeyOperation {
 	}
 }
 
+/** SQLite: TypeORM recreates the table internally via changeColumn — beware CASCADE FK data loss. */
 class ModifyNotNull extends TableOperation {
 	constructor(
 		tableName: string,

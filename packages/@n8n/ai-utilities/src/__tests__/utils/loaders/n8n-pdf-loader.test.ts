@@ -73,6 +73,21 @@ describe('N8nPdfLoader', () => {
 		expect(docs[2].metadata.loc).toEqual({ pageNumber: 3 });
 	});
 
+	it('returns custom document info entries as a plain object', async () => {
+		mockGetText.mockResolvedValue({ pages: [{ num: 1, text: 'Body' }], text: 'Body', total: 1 });
+		mockGetInfo.mockResolvedValue({
+			info: { Title: 'Sample', Custom: new Map([['Department', 'Finance']]) },
+			metadata: undefined,
+		});
+
+		const docs = await new N8nPdfLoader(makeBlob()).load();
+
+		expect(docs[0].metadata.pdf.info).toEqual({
+			Title: 'Sample',
+			Custom: { Department: 'Finance' },
+		});
+	});
+
 	it('concatenates pages into a single Document when splitPages is false', async () => {
 		mockGetText.mockResolvedValue({
 			pages: [
@@ -223,6 +238,37 @@ describe('N8nPdfLoader', () => {
 		expect(docs[0].metadata).toMatchObject({
 			source: 'blob',
 			blobType: 'application/pdf',
+		});
+	});
+
+	// `pdf-parse` v2 is backed by pdfjs-dist, which references the `DOMMatrix`
+	// global. Node.js does not provide it, so the loader must polyfill it before
+	// parsing — otherwise pdfjs throws "DOMMatrix is not defined" on PDFs that
+	// exercise that code path.
+	describe('DOMMatrix polyfill', () => {
+		const hadDomMatrix = 'DOMMatrix' in globalThis;
+		const originalDomMatrix: unknown = Reflect.get(globalThis, 'DOMMatrix');
+
+		afterAll(() => {
+			if (hadDomMatrix) {
+				Reflect.set(globalThis, 'DOMMatrix', originalDomMatrix);
+			} else {
+				Reflect.deleteProperty(globalThis, 'DOMMatrix');
+			}
+		});
+
+		it('defines a usable DOMMatrix global before parsing when one is absent', async () => {
+			Reflect.deleteProperty(globalThis, 'DOMMatrix');
+			mockGetText.mockResolvedValue({
+				pages: [{ num: 1, text: 'page' }],
+				text: 'page',
+				total: 1,
+			});
+
+			const loader = new N8nPdfLoader(makeBlob());
+			await loader.load();
+
+			expect(typeof Reflect.get(globalThis, 'DOMMatrix')).toBe('function');
 		});
 	});
 });

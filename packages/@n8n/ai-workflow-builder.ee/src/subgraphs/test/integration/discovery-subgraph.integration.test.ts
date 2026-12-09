@@ -55,7 +55,7 @@ const testPrompts = [
 	{
 		name: 'Data transformation workflow',
 		prompt: 'Read CSV file, transform data with JavaScript, and upload to Google Sheets',
-		expectedNodes: ['n8n-nodes-base.readBinaryFile', 'n8n-nodes-base.code'],
+		expectedNodes: ['n8n-nodes-base.readWriteFile', 'n8n-nodes-base.code'],
 		minNodes: 3,
 	},
 	{
@@ -185,7 +185,7 @@ describe('Discovery Subgraph - Integration Tests', () => {
 	vi.setConfig({ testTimeout: 1800000 }); // 30 minutes
 
 	beforeAll(async () => {
-		// Override console.log to use process.stdout directly, bypassing Jest's
+		// Override console.log to use process.stdout directly, bypassing Vitest's
 		// verbose wrapper that adds stack traces to every log line
 		vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
 			process.stdout.write(args.map(String).join(' ') + '\n');

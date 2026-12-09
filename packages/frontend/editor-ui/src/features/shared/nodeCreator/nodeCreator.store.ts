@@ -19,10 +19,12 @@ import { STORES } from '@n8n/stores';
 import { defineStore } from 'pinia';
 
 import { useExternalHooks } from '@/app/composables/useExternalHooks';
-import { useTelemetry } from '@/app/composables/useTelemetry';
+import { useTelemetry } from '@n8n/composables/useTelemetry';
+import { useAiGatewayStore } from '@/app/stores/aiGateway.store';
 import { useNodeTypesStore } from '@/app/stores/nodeTypes.store';
+import { useSettingsStore } from '@n8n/stores/settings.store';
 import { useUIStore } from '@/app/stores/ui.store';
-import { useWorkflowsStore } from '@/app/stores/workflows.store';
+import { useRouteWorkflowId } from '@/app/composables/useWorkflowId';
 import type { TelemetryNdvType } from '@/app/types/telemetry';
 import { getNodeIconSource } from '@/app/utils/nodeIcon';
 import { isVueFlowConnection } from '@/app/utils/typeGuards';
@@ -39,7 +41,7 @@ import type { IDataObject, NodeConnectionType } from 'n8n-workflow';
 import { NodeConnectionTypes, isCommunityPackageName } from 'n8n-workflow';
 import { computed, nextTick, ref } from 'vue';
 import { useGetNodeCreatorFilter } from './composables/useGetNodeCreatorFilter';
-import { useViewStacks } from './composables/useViewStacks';
+import { useViewStacks, type ViewStack } from './composables/useViewStacks';
 import { prepareCommunityNodeDetailsViewStack, transformNodeType } from './nodeCreator.utils';
 import {
 	createWorkflowDocumentId,
@@ -47,8 +49,8 @@ import {
 } from '@/app/stores/workflowDocument.store';
 
 export const useNodeCreatorStore = defineStore(STORES.NODE_CREATOR, () => {
-	const workflowsStore = useWorkflowsStore();
-	const ndvStore = computed(() => useNDVStore(createWorkflowDocumentId(workflowsStore.workflowId)));
+	const routeWorkflowId = useRouteWorkflowId();
+	const ndvStore = computed(() => useNDVStore(createWorkflowDocumentId(routeWorkflowId.value)));
 	const uiStore = useUIStore();
 	const nodeTypesStore = useNodeTypesStore();
 	const telemetry = useTelemetry();
@@ -64,6 +66,9 @@ export const useNodeCreatorStore = defineStore(STORES.NODE_CREATOR, () => {
 	const isCreateNodeActive = ref<boolean>(false);
 
 	const openingContext = ref<null | 'replacement'>(null);
+	/** True when the setup panel started the replacement, so the creator opens beside it. */
+	const isReplacingFromSetupPanel = ref(false);
+	const pendingInitialViewStack = ref<ViewStack | null>(null);
 
 	const nodePanelSessionId = ref<string>('');
 
@@ -244,6 +249,9 @@ export const useNodeCreatorStore = defineStore(STORES.NODE_CREATOR, () => {
 		if (!nodeType) {
 			return;
 		}
+		// This entry point is not associated with a node-creator action. Clear a
+		// previous source so consumers do not attribute this open to stale context.
+		setOpenSource('');
 		setNodeCreatorState({
 			workflowId,
 			createNodeActive: true,
@@ -306,29 +314,29 @@ export const useNodeCreatorStore = defineStore(STORES.NODE_CREATOR, () => {
 
 		ndvStore.value.unsetActiveNodeName();
 		setSelectedView(REGULAR_NODE_CREATOR_VIEW);
+		pendingInitialViewStack.value = {
+			subcategory: '*',
+			title: actionNode.properties.displayName,
+			nodeIcon: {
+				type: 'icon',
+				name: 'check-check',
+			},
+			rootView: 'Regular',
+			mode: 'actions',
+			items: transformedActions,
+		};
 		setNodeCreatorState({
 			workflowId,
 			source: eventSource,
 			createNodeActive: true,
 			nodeCreatorView: REGULAR_NODE_CREATOR_VIEW,
 		});
+	}
 
-		setTimeout(() => {
-			useViewStacks().pushViewStack(
-				{
-					subcategory: '*',
-					title: actionNode.properties.displayName,
-					nodeIcon: {
-						type: 'icon',
-						name: 'check-check',
-					},
-					rootView: 'Regular',
-					mode: 'actions',
-					items: transformedActions,
-				},
-				{ resetStacks: true },
-			);
-		});
+	function consumePendingInitialViewStack(): ViewStack | null {
+		const stack = pendingInitialViewStack.value;
+		pendingInitialViewStack.value = null;
+		return stack;
 	}
 
 	function resetNodesPanelSession() {
@@ -354,6 +362,14 @@ export const useNodeCreatorStore = defineStore(STORES.NODE_CREATOR, () => {
 		workflow_id?: string;
 	}) {
 		resetNodesPanelSession();
+
+		// Config for Connect search boost; wallet for the credits pill.
+		if (useSettingsStore().isAiGatewayEnabled) {
+			const aiGatewayStore = useAiGatewayStore();
+			void aiGatewayStore.fetchConfig();
+			void aiGatewayStore.fetchWallet();
+		}
+
 		trackNodeCreatorEvent('User opened nodes panel', {
 			source,
 			mode,
@@ -380,7 +396,7 @@ export const useNodeCreatorStore = defineStore(STORES.NODE_CREATOR, () => {
 		}
 		const { results_count, trigger_count, regular_count, community_count } = filteredNodes.reduce(
 			(accu, node) => {
-				if (!('properties' in node)) {
+				if (!('properties' in node) || node.type === 'command') {
 					return accu;
 				}
 				const isCustomAction =
@@ -442,6 +458,10 @@ export const useNodeCreatorStore = defineStore(STORES.NODE_CREATOR, () => {
 		});
 	}
 
+	function onAgentPanelOptionSelected(properties: { choice: 'create_new' | 'existing_agent' }) {
+		trackNodeCreatorEvent('User selected agent in node creator panel', properties);
+	}
+
 	function onNodeAddedToCanvas(properties: {
 		node_id: string;
 		node_type: string;
@@ -473,6 +493,7 @@ export const useNodeCreatorStore = defineStore(STORES.NODE_CREATOR, () => {
 	return {
 		isCreateNodeActive,
 		openingContext,
+		isReplacingFromSetupPanel,
 		openSource,
 		selectedView,
 		mergedNodes,
@@ -489,12 +510,14 @@ export const useNodeCreatorStore = defineStore(STORES.NODE_CREATOR, () => {
 		openNodeCreatorForTriggerNodes,
 		openNodeCreatorForRegularNodes,
 		openNodeCreatorForActions,
+		consumePendingInitialViewStack,
 		onCreatorOpened,
 		onNodeFilterChanged,
 		onCategoryExpanded,
 		onActionsCustomAPIClicked,
 		onViewActions,
 		onSubcategorySelected,
+		onAgentPanelOptionSelected,
 		onNodeAddedToCanvas,
 		openNodeCreatorWithNode,
 	};

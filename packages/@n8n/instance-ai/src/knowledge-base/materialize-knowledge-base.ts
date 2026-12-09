@@ -4,13 +4,23 @@ import {
 	WorkflowTechnique,
 	type WorkflowTechniqueType as BestPracticesGuideId,
 } from '@n8n/workflow-sdk/prompts/best-practices';
+import { NATIVE_NODE_PREFERENCE } from '@n8n/workflow-sdk/prompts/node-selection';
+import {
+	ADDITIONAL_FUNCTIONS,
+	NODE_GROUPS_REFERENCE,
+	SDK_LANGUAGE_REFERENCE,
+} from '@n8n/workflow-sdk/prompts/sdk-reference';
+import { readdir, readFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import { join as posixJoin } from 'node:path/posix';
 
 import type { Logger } from '../logger';
+import { traceSandboxOperation } from '../tracing/sandbox-tracing';
 import { computeWorkspaceContentHash } from '../workspace/compute-workspace-content-hash';
 import {
 	loadPrebakedWorkspaceBundle,
 	materializeWorkspaceBundle,
+	type VerifiedWorkspaceBundles,
 } from '../workspace/prebaked-workspace-bundle';
 import type { SandboxWorkspace } from '../workspace/sandbox-fs';
 import { stringifyWorkspaceJson, withTrailingNewline } from '../workspace/workspace-file-content';
@@ -18,8 +28,16 @@ import { WORKSPACE_MANIFEST_FILE } from '../workspace/workspace-manifest';
 
 export const SANDBOX_KNOWLEDGE_BASE_DIR = 'knowledge-base';
 export const KNOWLEDGE_BASE_BEST_PRACTICES_DIR = 'best-practices';
+export const KNOWLEDGE_BASE_REFERENCE_DIR = 'reference';
+export const KNOWLEDGE_BASE_INDEX_FILE = 'index.json';
+export const INSTANCE_AI_KNOWLEDGE_BASE_SOURCE_DIR = resolve(
+	__dirname,
+	'..',
+	'..',
+	'knowledge-base',
+);
 export const KNOWLEDGE_BASE_MANIFEST_FILE = WORKSPACE_MANIFEST_FILE;
-export const KNOWLEDGE_BASE_MANIFEST_SCHEMA_VERSION = 1;
+export const KNOWLEDGE_BASE_MANIFEST_SCHEMA_VERSION = 4;
 
 export interface KnowledgeBaseIndexEntry {
 	id: BestPracticesGuideId;
@@ -31,6 +49,27 @@ export interface KnowledgeBaseIndexEntry {
 
 export interface KnowledgeBaseBestPracticesIndex {
 	entries: KnowledgeBaseIndexEntry[];
+}
+
+export interface KnowledgeBaseReferenceIndexEntry {
+	id: string;
+	description: string;
+	file: string;
+}
+
+export interface KnowledgeBaseReferenceIndex {
+	entries: KnowledgeBaseReferenceIndexEntry[];
+}
+
+export interface KnowledgeBaseRootIndex {
+	bestPractices: {
+		indexFile: string;
+		entries: KnowledgeBaseIndexEntry[];
+	};
+	reference: {
+		indexFile: string;
+		entries: KnowledgeBaseReferenceIndexEntry[];
+	};
 }
 
 export interface KnowledgeBaseWorkspaceManifest {
@@ -46,20 +85,123 @@ export interface KnowledgeBaseWorkspaceBundle {
 	contentHash: string;
 }
 
-interface MaterializeKnowledgeBaseOptions {
-	workspace: SandboxWorkspace;
+export interface BuildKnowledgeBaseWorkspaceBundleOptions {
 	root: string;
-	logger?: Logger;
+	logger: Logger;
 }
 
-export function buildKnowledgeBaseWorkspaceBundle({
-	root,
-}: {
-	root: string;
-}): KnowledgeBaseWorkspaceBundle {
+interface MaterializeKnowledgeBaseOptions extends BuildKnowledgeBaseWorkspaceBundleOptions {
+	workspace: SandboxWorkspace;
+	verifiedBundles?: VerifiedWorkspaceBundles;
+}
+
+const KNOWLEDGE_BASE_REFERENCE_ENTRIES: Array<
+	Pick<KnowledgeBaseReferenceIndexEntry, 'id' | 'description'> & {
+		fileName: string;
+		/** When set, content comes from this string instead of a source file. */
+		content?: string;
+	}
+> = [
+	{
+		id: 'trigger-input-data-shapes',
+		description:
+			'Per-trigger inputData shapes for workflow_builder_verify_built_workflow and run_workflow',
+		fileName: 'trigger-input-data-shapes.md',
+	},
+	{
+		id: 'open-ai-output-shape',
+		description:
+			'OpenAI node (@n8n/n8n-nodes-langchain.openAi) output shape for downstream expressions',
+		fileName: 'open-ai-output-shape.md',
+	},
+	{
+		id: 'anthropic-output-shape',
+		description:
+			'Anthropic node (@n8n/n8n-nodes-langchain.anthropic) output shape for downstream expressions and Code-node parsing',
+		fileName: 'anthropic-output-shape.md',
+	},
+	{
+		id: 'workflow-builder-guardrails',
+		description:
+			'Workflow builder guardrails for source preservation, fan-out/fan-in, effects, and Code nodes',
+		fileName: 'workflow-builder-guardrails.md',
+	},
+	{
+		id: 'workflow-sdk-language',
+		description:
+			'Allowed/forbidden constructs in workflow SDK builder code: methods, globals, language subset, node groups, workflow settings (timezone), native node mappings that replace Code nodes',
+		fileName: 'workflow-sdk-language.md',
+		// The mapping table ships with the SDK reference so the builder reads
+		// "which native node replaces this Code node" in the same file.
+		content: `${SDK_LANGUAGE_REFERENCE}\n## Native node mappings\n\n${NATIVE_NODE_PREFERENCE}\n`,
+	},
+	{
+		id: 'node-groups',
+		description:
+			'Node group rules for SDK builder code: .group(name, members, { description }), what makes a group valid',
+		fileName: 'node-groups.md',
+		content: NODE_GROUPS_REFERENCE,
+	},
+	{
+		id: 'sdk-additional-functions',
+		description:
+			'SDK helpers for builder code: sticky notes (sticky()), placeholder(), .output(n), .onError(), nodeJson()',
+		fileName: 'sdk-additional-functions.md',
+		content: ADDITIONAL_FUNCTIONS,
+	},
+];
+
+async function addReferenceFilesToKnowledgeBase(
+	files: Map<string, string>,
+	rootDir: string,
+): Promise<KnowledgeBaseReferenceIndexEntry[]> {
+	const referenceSourceDir = join(
+		INSTANCE_AI_KNOWLEDGE_BASE_SOURCE_DIR,
+		KNOWLEDGE_BASE_REFERENCE_DIR,
+	);
+	const referenceEntries: KnowledgeBaseReferenceIndexEntry[] = [];
+
+	for (const entry of KNOWLEDGE_BASE_REFERENCE_ENTRIES) {
+		const relativeFilePath = posixJoin(KNOWLEDGE_BASE_REFERENCE_DIR, entry.fileName);
+		const content =
+			entry.content ?? (await readFile(join(referenceSourceDir, entry.fileName), 'utf-8'));
+		files.set(posixJoin(rootDir, relativeFilePath), withTrailingNewline(content));
+		referenceEntries.push({
+			id: entry.id,
+			description: entry.description,
+			file: relativeFilePath,
+		});
+	}
+
+	const referenceIndexPath = posixJoin(
+		rootDir,
+		KNOWLEDGE_BASE_REFERENCE_DIR,
+		KNOWLEDGE_BASE_INDEX_FILE,
+	);
+	const referenceIndex: KnowledgeBaseReferenceIndex = { entries: referenceEntries };
+	files.set(referenceIndexPath, stringifyWorkspaceJson(referenceIndex));
+
+	// Guard against unexpected extra files in the source directory during development.
+	const sourceFiles = (await readdir(referenceSourceDir)).filter((name) => name.endsWith('.md'));
+	const expectedFiles = new Set(KNOWLEDGE_BASE_REFERENCE_ENTRIES.map((entry) => entry.fileName));
+	for (const sourceFile of sourceFiles) {
+		if (!expectedFiles.has(sourceFile)) {
+			throw new Error(
+				`Unexpected knowledge-base reference file "${sourceFile}". Add it to KNOWLEDGE_BASE_REFERENCE_ENTRIES.`,
+			);
+		}
+	}
+
+	return referenceEntries;
+}
+
+export async function buildKnowledgeBaseWorkspaceBundle(
+	options: BuildKnowledgeBaseWorkspaceBundleOptions,
+): Promise<KnowledgeBaseWorkspaceBundle> {
+	const { root } = options;
 	const rootDir = posixJoin(root, SANDBOX_KNOWLEDGE_BASE_DIR);
 	const files = new Map<string, string>();
-	const entries: KnowledgeBaseIndexEntry[] = [];
+	const bestPracticeEntries: KnowledgeBaseIndexEntry[] = [];
 
 	for (const guideId of Object.values(WorkflowTechnique)) {
 		const doc = bestPracticesRegistry[guideId];
@@ -77,12 +219,31 @@ export function buildKnowledgeBaseWorkspaceBundle({
 			entry.version = doc.version;
 		}
 
-		entries.push(entry);
+		bestPracticeEntries.push(entry);
 	}
 
-	const indexPath = posixJoin(rootDir, KNOWLEDGE_BASE_BEST_PRACTICES_DIR, 'index.json');
-	const index: KnowledgeBaseBestPracticesIndex = { entries };
-	files.set(indexPath, stringifyWorkspaceJson(index));
+	const bestPracticesIndexPath = posixJoin(
+		rootDir,
+		KNOWLEDGE_BASE_BEST_PRACTICES_DIR,
+		KNOWLEDGE_BASE_INDEX_FILE,
+	);
+	const bestPracticesIndex: KnowledgeBaseBestPracticesIndex = { entries: bestPracticeEntries };
+	files.set(bestPracticesIndexPath, stringifyWorkspaceJson(bestPracticesIndex));
+
+	const referenceEntries = await addReferenceFilesToKnowledgeBase(files, rootDir);
+
+	const rootIndexPath = posixJoin(rootDir, KNOWLEDGE_BASE_INDEX_FILE);
+	const rootIndex: KnowledgeBaseRootIndex = {
+		bestPractices: {
+			indexFile: posixJoin(KNOWLEDGE_BASE_BEST_PRACTICES_DIR, KNOWLEDGE_BASE_INDEX_FILE),
+			entries: bestPracticeEntries,
+		},
+		reference: {
+			indexFile: posixJoin(KNOWLEDGE_BASE_REFERENCE_DIR, KNOWLEDGE_BASE_INDEX_FILE),
+			entries: referenceEntries,
+		},
+	};
+	files.set(rootIndexPath, stringifyWorkspaceJson(rootIndex));
 
 	const manifestPath = posixJoin(rootDir, KNOWLEDGE_BASE_MANIFEST_FILE);
 	const contentHash = computeWorkspaceContentHash(files);
@@ -95,7 +256,7 @@ export function buildKnowledgeBaseWorkspaceBundle({
 	return {
 		rootDir,
 		manifestPath,
-		indexPath,
+		indexPath: rootIndexPath,
 		files,
 		contentHash,
 	};
@@ -103,34 +264,20 @@ export function buildKnowledgeBaseWorkspaceBundle({
 
 const KNOWLEDGE_BASE_FILE_LABEL = 'Knowledge base file';
 
-export async function loadPrebakedKnowledgeBaseBundle({
-	workspace,
-	root,
-	logger,
-}: MaterializeKnowledgeBaseOptions): Promise<KnowledgeBaseWorkspaceBundle | undefined> {
-	const bundle = buildKnowledgeBaseWorkspaceBundle({ root });
+export async function loadPrebakedKnowledgeBaseBundle(
+	options: MaterializeKnowledgeBaseOptions,
+): Promise<KnowledgeBaseWorkspaceBundle | undefined> {
+	const bundle = await buildKnowledgeBaseWorkspaceBundle(options);
 
 	return await loadPrebakedWorkspaceBundle({
-		workspace,
+		workspace: options.workspace,
+		verifiedBundles: options.verifiedBundles,
 		manifestPath: bundle.manifestPath,
 		expectedHash: bundle.contentHash,
 		hashField: 'contentHash',
 		schemaVersion: KNOWLEDGE_BASE_MANIFEST_SCHEMA_VERSION,
 		resourceLabel: KNOWLEDGE_BASE_FILE_LABEL,
-		logger,
-		invalidManifestLogMessage: 'Ignoring invalid prebaked knowledge base manifest',
-		staleManifestLogMessage: 'Ignoring stale prebaked knowledge base manifest',
-		staleManifestLogKeys: {
-			expected: 'expectedContentHash',
-			actual: 'actualContentHash',
-		},
-		successLogMessage: 'Using prebaked knowledge base from workspace',
-		successLogContext: (loadedBundle) => ({
-			root,
-			knowledgeBaseRoot: loadedBundle.rootDir,
-			contentHash: loadedBundle.contentHash,
-			fileCount: loadedBundle.files.size,
-		}),
+		logger: options.logger,
 		buildBundle: () => bundle,
 	});
 }
@@ -138,18 +285,23 @@ export async function loadPrebakedKnowledgeBaseBundle({
 export async function materializeKnowledgeBaseIntoWorkspace(
 	options: MaterializeKnowledgeBaseOptions,
 ): Promise<KnowledgeBaseWorkspaceBundle> {
-	return await materializeWorkspaceBundle({
-		workspace: options.workspace,
-		resourceLabel: KNOWLEDGE_BASE_FILE_LABEL,
-		logger: options.logger,
-		loadPrebaked: async () => await loadPrebakedKnowledgeBaseBundle(options),
-		buildBundle: () => buildKnowledgeBaseWorkspaceBundle({ root: options.root }),
-		materializedLogMessage: 'Materialized knowledge base into workspace',
-		materializedLogContext: (bundle) => ({
-			root: options.root,
-			knowledgeBaseRoot: bundle.rootDir,
-			contentHash: bundle.contentHash,
-			fileCount: bundle.files.size,
-		}),
-	});
+	return await traceSandboxOperation(
+		'sync-knowledge-base',
+		{
+			processResult: (bundle) => ({
+				outputs: { contentHash: bundle.contentHash, fileCount: bundle.files.size },
+			}),
+		},
+		async () => {
+			return await materializeWorkspaceBundle({
+				workspace: options.workspace,
+				verifiedBundles: options.verifiedBundles,
+				resourceLabel: KNOWLEDGE_BASE_FILE_LABEL,
+				logger: options.logger,
+				loadPrebaked: async () => await loadPrebakedKnowledgeBaseBundle(options),
+				buildBundle: async () => await buildKnowledgeBaseWorkspaceBundle(options),
+				bundleHash: (bundle) => bundle.contentHash,
+			});
+		},
+	);
 }

@@ -1,8 +1,10 @@
+import { NATIVE_NODE_PREFERENCE } from '@n8n/workflow-sdk/prompts/node-selection';
 import { jsonParse } from 'n8n-workflow';
 
 import type { SandboxWorkspace } from '../../workspace/sandbox-fs';
 import {
 	buildKnowledgeBaseWorkspaceBundle,
+	KNOWLEDGE_BASE_INDEX_FILE,
 	KNOWLEDGE_BASE_MANIFEST_FILE,
 	loadPrebakedKnowledgeBaseBundle,
 	materializeKnowledgeBaseIntoWorkspace,
@@ -10,6 +12,8 @@ import {
 } from '../materialize-knowledge-base';
 
 const ROOT = '/home/daytona/workspace';
+
+const mockLogger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } as never;
 
 function createSandboxWorkspace(files: Map<string, string>): {
 	workspace: SandboxWorkspace;
@@ -46,8 +50,8 @@ function createSandboxWorkspace(files: Map<string, string>): {
 }
 
 describe('buildKnowledgeBaseWorkspaceBundle', () => {
-	it('builds best-practice markdown files, index, and manifest', () => {
-		const bundle = buildKnowledgeBaseWorkspaceBundle({ root: ROOT });
+	it('builds best-practice markdown files, section indexes, root index, and manifest v4', async () => {
+		const bundle = await buildKnowledgeBaseWorkspaceBundle({ root: ROOT, logger: mockLogger });
 
 		expect(bundle.rootDir).toBe(`${ROOT}/${SANDBOX_KNOWLEDGE_BASE_DIR}`);
 		expect(
@@ -57,19 +61,116 @@ describe('buildKnowledgeBaseWorkspaceBundle', () => {
 			bundle.files.get(`${ROOT}/${SANDBOX_KNOWLEDGE_BASE_DIR}/best-practices/index.json`),
 		).toBeDefined();
 		expect(
-			bundle.files.get(`${ROOT}/${SANDBOX_KNOWLEDGE_BASE_DIR}/${KNOWLEDGE_BASE_MANIFEST_FILE}`),
+			bundle.files.get(`${ROOT}/${SANDBOX_KNOWLEDGE_BASE_DIR}/${KNOWLEDGE_BASE_INDEX_FILE}`),
 		).toBeDefined();
+		const manifest = jsonParse<{
+			schemaVersion: number;
+			contentHash: string;
+		}>(
+			bundle.files.get(`${ROOT}/${SANDBOX_KNOWLEDGE_BASE_DIR}/${KNOWLEDGE_BASE_MANIFEST_FILE}`) ??
+				'',
+		);
+		expect(manifest.schemaVersion).toBe(4);
+		expect(manifest.contentHash).toBe(bundle.contentHash);
 		expect(bundle.contentHash).toMatch(/^[a-f0-9]{12}$/);
 
-		const index = jsonParse<{ entries: Array<{ id: string; hasDocumentation: boolean }> }>(
-			bundle.files.get(`${ROOT}/${SANDBOX_KNOWLEDGE_BASE_DIR}/best-practices/index.json`) ?? '',
-		);
-		expect(index.entries.some((entry) => entry.id === 'scheduling' && entry.hasDocumentation)).toBe(
-			true,
-		);
+		const bestPracticesIndex = jsonParse<{
+			entries: Array<{ id: string; hasDocumentation: boolean }>;
+		}>(bundle.files.get(`${ROOT}/${SANDBOX_KNOWLEDGE_BASE_DIR}/best-practices/index.json`) ?? '');
 		expect(
-			index.entries.some((entry) => entry.id === 'monitoring' && !entry.hasDocumentation),
+			bestPracticesIndex.entries.some(
+				(entry) => entry.id === 'scheduling' && entry.hasDocumentation,
+			),
 		).toBe(true);
+		expect(
+			bestPracticesIndex.entries.some(
+				(entry) => entry.id === 'monitoring' && !entry.hasDocumentation,
+			),
+		).toBe(true);
+
+		expect(
+			bundle.files.get(
+				`${ROOT}/${SANDBOX_KNOWLEDGE_BASE_DIR}/reference/trigger-input-data-shapes.md`,
+			),
+		).toContain('# Per-trigger `inputData` shape');
+		expect(
+			bundle.files.get(`${ROOT}/${SANDBOX_KNOWLEDGE_BASE_DIR}/reference/open-ai-output-shape.md`),
+		).toContain('# OpenAI node output shape');
+		expect(
+			bundle.files.get(`${ROOT}/${SANDBOX_KNOWLEDGE_BASE_DIR}/reference/anthropic-output-shape.md`),
+		).toContain('# Anthropic node output shape');
+		expect(
+			bundle.files.get(
+				`${ROOT}/${SANDBOX_KNOWLEDGE_BASE_DIR}/reference/workflow-builder-guardrails.md`,
+			),
+		).toContain('# Workflow Builder Guardrails');
+
+		const sdkLanguageReference = bundle.files.get(
+			`${ROOT}/${SANDBOX_KNOWLEDGE_BASE_DIR}/reference/workflow-sdk-language.md`,
+		);
+		expect(sdkLanguageReference).toContain('# Workflow SDK language reference');
+		// The Code-node-to-native-node mapping table rides along in the same file.
+		expect(sdkLanguageReference).toContain('## Native node mappings');
+		expect(sdkLanguageReference).toContain(NATIVE_NODE_PREFERENCE);
+
+		// Rules only: the when-to-group guidance already lives in the skill's
+		// always-loaded "## Node Groups" section, so it is not repeated here.
+		const nodeGroupsReference = bundle.files.get(
+			`${ROOT}/${SANDBOX_KNOWLEDGE_BASE_DIR}/reference/node-groups.md`,
+		);
+		expect(nodeGroupsReference).toContain('## Node groups');
+		expect(nodeGroupsReference).not.toContain('## Grouping');
+
+		const rootIndex = jsonParse<{
+			bestPractices: { indexFile: string; entries: Array<{ id: string }> };
+			templates?: unknown;
+			reference: { indexFile: string; entries: Array<{ id: string; file: string }> };
+		}>(
+			bundle.files.get(`${ROOT}/${SANDBOX_KNOWLEDGE_BASE_DIR}/${KNOWLEDGE_BASE_INDEX_FILE}`) ?? '',
+		);
+		expect(rootIndex.bestPractices.indexFile).toBe('best-practices/index.json');
+		expect(rootIndex.reference.indexFile).toBe('reference/index.json');
+		expect(rootIndex.templates).toBeUndefined();
+		expect([...bundle.files.keys()].some((path) => path.includes('/templates/'))).toBe(false);
+		expect(rootIndex.reference.entries).toEqual([
+			expect.objectContaining({
+				id: 'trigger-input-data-shapes',
+				file: 'reference/trigger-input-data-shapes.md',
+			}),
+			expect.objectContaining({
+				id: 'open-ai-output-shape',
+				file: 'reference/open-ai-output-shape.md',
+			}),
+			expect.objectContaining({
+				id: 'anthropic-output-shape',
+				file: 'reference/anthropic-output-shape.md',
+			}),
+			expect.objectContaining({
+				id: 'workflow-builder-guardrails',
+				file: 'reference/workflow-builder-guardrails.md',
+			}),
+			expect.objectContaining({
+				id: 'workflow-sdk-language',
+				file: 'reference/workflow-sdk-language.md',
+			}),
+			expect.objectContaining({
+				id: 'node-groups',
+				file: 'reference/node-groups.md',
+			}),
+			expect.objectContaining({
+				id: 'sdk-additional-functions',
+				file: 'reference/sdk-additional-functions.md',
+			}),
+		]);
+		expect(
+			bundle.files.has(
+				`${ROOT}/${SANDBOX_KNOWLEDGE_BASE_DIR}/reference/sdk-additional-functions.md`,
+			),
+		).toBe(true);
+		expect(rootIndex.bestPractices.entries.some((entry) => entry.id === 'scheduling')).toBe(true);
+		expect(bundle.indexPath).toBe(
+			`${ROOT}/${SANDBOX_KNOWLEDGE_BASE_DIR}/${KNOWLEDGE_BASE_INDEX_FILE}`,
+		);
 	});
 });
 
@@ -78,6 +179,7 @@ describe('materializeKnowledgeBaseIntoWorkspace', () => {
 		const { workspace, writes } = createSandboxWorkspace(new Map());
 
 		const bundle = await materializeKnowledgeBaseIntoWorkspace({
+			logger: mockLogger,
 			workspace,
 			root: ROOT,
 		});
@@ -88,7 +190,7 @@ describe('materializeKnowledgeBaseIntoWorkspace', () => {
 	});
 
 	it('reuses prebaked knowledge base when the manifest hash matches', async () => {
-		const bundle = buildKnowledgeBaseWorkspaceBundle({ root: ROOT });
+		const bundle = await buildKnowledgeBaseWorkspaceBundle({ root: ROOT, logger: mockLogger });
 		const files = new Map<string, string>();
 		for (const [path, content] of bundle.files) {
 			files.set(path, content);
@@ -96,10 +198,12 @@ describe('materializeKnowledgeBaseIntoWorkspace', () => {
 		const { workspace, writes } = createSandboxWorkspace(files);
 
 		const prebaked = await loadPrebakedKnowledgeBaseBundle({
+			logger: mockLogger,
 			workspace,
 			root: ROOT,
 		});
 		const materialized = await materializeKnowledgeBaseIntoWorkspace({
+			logger: mockLogger,
 			workspace,
 			root: ROOT,
 		});
@@ -109,20 +213,20 @@ describe('materializeKnowledgeBaseIntoWorkspace', () => {
 		expect(writes.size).toBe(0);
 	});
 
-	it('rematerializes when prebaked manifest exists but payload is incomplete', async () => {
-		const bundle = buildKnowledgeBaseWorkspaceBundle({ root: ROOT });
+	it('trusts a matching prebaked manifest without checking each payload file', async () => {
+		const bundle = await buildKnowledgeBaseWorkspaceBundle({ root: ROOT, logger: mockLogger });
 		const files = new Map<string, string>([
 			[bundle.manifestPath, bundle.files.get(bundle.manifestPath) ?? ''],
 		]);
 		const { workspace, writes } = createSandboxWorkspace(files);
 
 		const materialized = await materializeKnowledgeBaseIntoWorkspace({
+			logger: mockLogger,
 			workspace,
 			root: ROOT,
 		});
 
 		expect(materialized.contentHash).toBe(bundle.contentHash);
-		expect(writes.has(bundle.indexPath)).toBe(true);
-		expect(writes.size).toBeGreaterThan(1);
+		expect(writes.size).toBe(0);
 	});
 });

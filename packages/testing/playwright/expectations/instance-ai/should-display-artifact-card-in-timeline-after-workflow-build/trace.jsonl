@@ -1,3 +1,0 @@
-{"kind":"header","version":1,"testName":"recording","recordedAt":"2026-05-30T17:07:13.210Z"}
-{"kind":"tool-call","stepId":1,"agentRole":"orchestrator","toolName":"build-workflow","input":{},"output":{"result":"Error: build-workflow must be planned before creating a new workflow.","taskId":""}}
-{"kind":"tool-call","stepId":2,"agentRole":"orchestrator","toolName":"build-workflow","input":{},"output":{"success":true,"workflowId":"WkUm0urtxFkiL1zy"}}

@@ -1,7 +1,7 @@
 import type { BooleanLicenseFeature } from '@n8n/constants';
 import { LICENSE_FEATURES, UNLIMITED_LICENSE_QUOTA } from '@n8n/constants';
 import { Service } from '@n8n/di';
-import { UnexpectedError } from 'n8n-workflow';
+import { UnexpectedError } from '@n8n/errors';
 
 import type { FeatureReturnType, LicenseProvider } from './types';
 
@@ -50,6 +50,12 @@ export class LicenseState {
 		return this.licenseProvider.getValue(feature);
 	}
 
+	isEnterprisePlan() {
+		this.assertProvider();
+
+		return this.licenseProvider.isEnterprisePlan();
+	}
+
 	// --------------------
 	//      booleans
 	// --------------------
@@ -64,6 +70,14 @@ export class LicenseState {
 
 	isPersonalSpacePolicyLicensed() {
 		return this.isLicensed(LICENSE_FEATURES.PERSONAL_SPACE_POLICY);
+	}
+
+	isWorkflowReviewsLicensed() {
+		return this.isLicensed(LICENSE_FEATURES.WORKFLOW_REVIEWS);
+	}
+
+	isExecutionLimitsLicensed() {
+		return this.isLicensed(LICENSE_FEATURES.EXECUTION_LIMITS);
 	}
 
 	isSharingLicensed() {
@@ -98,16 +112,20 @@ export class LicenseState {
 		return this.isLicensed('feat:aiAssistant');
 	}
 
-	isAskAiLicensed() {
-		return this.isLicensed('feat:askAi');
-	}
-
 	isAiCreditsLicensed() {
 		return this.isLicensed('feat:aiCredits');
 	}
 
 	isAiGatewayLicensed() {
 		return this.isLicensed('feat:aiGateway');
+	}
+
+	isAiGatewayCloudUbbLicensed() {
+		return this.isLicensed('feat:aiGatewayCloudUbb');
+	}
+
+	isAiAssistantCloudUbbEntitlementLicensed() {
+		return this.isLicensed('feat:aiAssistantCloudUbbEntitlement');
 	}
 
 	isAdvancedExecutionFiltersLicensed() {
@@ -124,6 +142,18 @@ export class LicenseState {
 
 	isBinaryDataS3Licensed() {
 		return this.isLicensed('feat:binaryDataS3');
+	}
+
+	isBinaryDataAzureLicensed() {
+		return this.isLicensed('feat:binaryDataAz');
+	}
+
+	isExecutionDataS3Licensed() {
+		return this.isLicensed('feat:executionDataS3');
+	}
+
+	isExecutionDataAzureLicensed() {
+		return this.isLicensed('feat:executionDataAz');
 	}
 
 	isMultiMainLicensed() {
@@ -148,6 +178,10 @@ export class LicenseState {
 
 	isWorkerViewLicensed() {
 		return this.isLicensed('feat:workerView');
+	}
+
+	isWorkerPoolsLicensed() {
+		return this.isLicensed('feat:workerPools');
 	}
 
 	isProjectRoleAdminLicensed() {
@@ -194,6 +228,10 @@ export class LicenseState {
 		return this.isLicensed(['feat:saml', 'feat:oidc']);
 	}
 
+	isOtelCustomSpanAttributesLicensed() {
+		return this.isLicensed(LICENSE_FEATURES.OTEL_CUSTOM_SPAN_ATTRIBUTES);
+	}
+
 	// --------------------
 	//      integers
 	// --------------------
@@ -232,6 +270,11 @@ export class LicenseState {
 
 	getMaxTeamProjects() {
 		return this.getValue('quota:maxTeamProjects') ?? 0;
+	}
+
+	isTeamProjectsLicensed() {
+		const quota = this.getMaxTeamProjects();
+		return quota === UNLIMITED_LICENSE_QUOTA || quota > 0;
 	}
 
 	getMaxWorkflowsWithEvaluations() {

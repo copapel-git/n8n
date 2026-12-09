@@ -6,6 +6,8 @@ import type { WorkflowToolRef } from '../types';
 
 const props = defineProps<{
 	initialRef: WorkflowToolRef;
+	projectId?: string;
+	submitCount?: number;
 }>();
 
 const emit = defineEmits<{
@@ -31,10 +33,25 @@ function getAllOutputs() {
 	return contentRef.value?.allOutputs ?? false;
 }
 
+function getWorkflow() {
+	return contentRef.value?.getWorkflow() ?? '';
+}
+
+function getWorkflowId() {
+	return contentRef.value?.getWorkflowId();
+}
+
+function getInputs() {
+	return contentRef.value?.getInputs();
+}
+
 defineExpose({
 	getName,
 	getDescription,
 	getAllOutputs,
+	getWorkflow,
+	getWorkflowId,
+	getInputs,
 	handleChangeName,
 });
 </script>
@@ -43,6 +60,8 @@ defineExpose({
 	<WorkflowToolConfigContent
 		ref="contentRef"
 		:initial-ref="props.initialRef"
+		:project-id="props.projectId"
+		:submit-count="props.submitCount"
 		@update:valid="emit('update:valid', $event)"
 		@update:node-name="emit('update:node-name', $event)"
 	/>

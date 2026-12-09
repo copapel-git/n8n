@@ -6,7 +6,7 @@
  */
 import type { BaseChatModel } from '@langchain/core/language_models/chat_models';
 import type { BaseMessage, AIMessage } from '@langchain/core/messages';
-import { HumanMessage, ToolMessage, isAIMessage } from '@langchain/core/messages';
+import { HumanMessage, ToolMessage } from '@langchain/core/messages';
 import { ChatPromptTemplate } from '@langchain/core/prompts';
 import type { Runnable, RunnableConfig } from '@langchain/core/runnables';
 import { tool, type StructuredTool } from '@langchain/core/tools';
@@ -25,7 +25,6 @@ import { LLMServiceError } from '@/errors';
 import type { ParentGraphState } from '@/parent-graph-state';
 import { buildDiscoveryPrompt } from '@/prompts';
 import { createGetDocumentationTool } from '@/tools/get-documentation.tool';
-import { createGetWorkflowExamplesTool } from '@/tools/get-workflow-examples.tool';
 import {
 	createIntrospectTool,
 	extractIntrospectionEventsFromMessages,
@@ -33,6 +32,7 @@ import {
 import { createNodeSearchTool } from '@/tools/node-search.tool';
 import { submitQuestionsTool } from '@/tools/submit-questions.tool';
 import { createPassthroughSsrfGuard, type SsrfGuard } from '@/tools/utils/ssrf-guard';
+import { isAIMessage } from '@/types/langchain';
 import {
 	createLangGraphSecurityManagerFactory,
 	createMutableSecurityManagerFactory,
@@ -265,7 +265,6 @@ export class DiscoverySubgraph extends BaseSubgraph<
 	private toolMap!: Map<string, StructuredTool>;
 	private logger?: Logger;
 	private parsedNodeTypes!: INodeTypeDescription[];
-	private featureFlags?: BuilderFeatureFlags;
 
 	/** Mutable state for planner web_fetch hooks, updated before each planner invocation */
 	private plannerWebFetchState: MutableWebFetchState = {
@@ -278,11 +277,8 @@ export class DiscoverySubgraph extends BaseSubgraph<
 	create(config: DiscoverySubgraphConfig) {
 		this.logger = config.logger;
 		this.parsedNodeTypes = config.parsedNodeTypes;
-		this.featureFlags = config.featureFlags;
 
 		// Check feature flags
-		const includeExamples = config.featureFlags?.templateExamples === true;
-		const includePlanMode = config.featureFlags?.planMode === true;
 		const enableIntrospection = config.featureFlags?.enableIntrospection === true;
 
 		// Create security manager factories for web_fetch in each context
@@ -293,30 +289,18 @@ export class DiscoverySubgraph extends BaseSubgraph<
 		const ssrf = config.ssrf ?? createPassthroughSsrfGuard();
 
 		// Create base tools - search_nodes provides all data needed for discovery
-		const baseTools: StructuredTool[] = includePlanMode
-			? [
-					createNodeSearchTool(config.parsedNodeTypes).tool,
-					submitQuestionsTool,
-					createWebFetchTool(discoverySecurityFactory, ssrf).tool,
-				]
-			: [
-					createNodeSearchTool(config.parsedNodeTypes).tool,
-					createWebFetchTool(discoverySecurityFactory, ssrf).tool,
-				];
+		const baseTools: StructuredTool[] = [
+			createNodeSearchTool(config.parsedNodeTypes).tool,
+			submitQuestionsTool,
+			createWebFetchTool(discoverySecurityFactory, ssrf).tool,
+		];
 
 		// Conditionally add introspect tool if feature flag is enabled
 		if (enableIntrospection) {
 			baseTools.push(createIntrospectTool(config.logger).tool);
 		}
 
-		// Conditionally add documentation and workflow examples tools if feature flag is enabled
-		const tools = includeExamples
-			? [
-					...baseTools,
-					createGetDocumentationTool().tool,
-					createGetWorkflowExamplesTool(config.logger).tool,
-				]
-			: baseTools;
+		const tools = baseTools;
 
 		this.toolMap = new Map(tools.map((toolInstance) => [toolInstance.name, toolInstance]));
 
@@ -327,11 +311,7 @@ export class DiscoverySubgraph extends BaseSubgraph<
 			schema: discoveryOutputSchema,
 		});
 
-		// Generate prompt based on feature flags
-		const discoveryPrompt = buildDiscoveryPrompt({
-			includeExamples,
-			includeQuestions: includePlanMode,
-		});
+		const discoveryPrompt = buildDiscoveryPrompt();
 
 		// Create agent with tools bound (including submit tool)
 		const systemPrompt = ChatPromptTemplate.fromMessages([
@@ -418,7 +398,7 @@ export class DiscoverySubgraph extends BaseSubgraph<
 		state: typeof DiscoverySubgraphState.State,
 		runnableConfig?: RunnableConfig,
 	) {
-		if (!this.featureFlags?.planMode || state.mode !== 'plan' || state.planOutput) {
+		if (state.mode !== 'plan' || state.planOutput) {
 			return {};
 		}
 
@@ -459,7 +439,6 @@ export class DiscoverySubgraph extends BaseSubgraph<
 	}
 
 	private shouldPlan(state: typeof DiscoverySubgraphState.State): 'planner' | typeof END {
-		if (!this.featureFlags?.planMode) return END;
 		if (state.mode !== 'plan') return END;
 		return state.planOutput ? END : 'planner';
 	}
@@ -551,7 +530,7 @@ export class DiscoverySubgraph extends BaseSubgraph<
 				'[Discovery] No submit_discovery_results tool call found - agent may have stopped early',
 				{
 					messageCount: state.messages.length,
-					lastMessageType: lastMessage?.getType(),
+					lastMessageType: lastMessage?.type,
 				},
 			);
 			return {
