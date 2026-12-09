@@ -1,12 +1,12 @@
 # n8n
 
-> Fork do [n8n](https://github.com/n8n-io/n8n) (versão 2.25.1) que roda a automação de workflows da Copapel em `n8n.copapel.com.br`.
+> Fork do [n8n](https://github.com/n8n-io/n8n) (versão 3.5.5) que roda a automação de workflows da Copapel em `n8n.copapel.com.br`.
 
 | | |
 |---|---|
 | **Status** | Em produção |
-| **Produção** | https://n8n.copapel.com.br (`docker-compose.prod.yml`; stack/endpoint no Portainer: `<preencher>`) |
-| **Versão** | n8n `2.25.1` (`packages/cli/package.json`), imagem `copapel/n8n:2.25.1` |
+| **Produção** | https://n8n.copapel.com.br (`docker-compose.prod.yml`; stack `n8n-copapel` no Portainer de produção) |
+| **Versão** | n8n `3.5.5` (`packages/cli/package.json`), imagem `copapel/n8n:3.5.5` |
 | **Relacionados** | `n8n-skills` (skills lidas pelos agentes de IA desta instância) |
 
 ## O que é
@@ -19,18 +19,22 @@ upstream continua igual; as mudanças da casa são:
 - `packages/cli/src/license.ts`: as checagens de licença foram trocadas para
   liberar as features licenciadas (plano reportado como `Enterprise`, quotas
   ilimitadas), menos `API_DISABLED` e `SHOW_NON_PROD_BANNER`.
-- `docker/images/*/Dockerfile`: Node fixo em `24.22.1` / Alpine 3.23 (correção
-  de segurança do Node de 21/10/2026; tag flutuante reaproveitava imagem antiga
-  em cache).
-- `docker-compose.local.yml` e `docker-compose.prod.yml`: como a imagem sobe
-  na máquina local e em produção.
+- `docker-compose.local.yml`, `docker-compose.copapel.yaml` (homologação) e
+  `docker-compose.prod.yml` (cópia da stack de produção): como a imagem sobe
+  em cada ambiente.
+- `upgrade-prd-3.5.5.sh`: atualização de produção da 2.36.9 para a 3.5.5
+  (backup, pausa para o Portainer, rollback).
+
+Os Dockerfiles são os do upstream. A partir da 3.x, o Node vem fixo por digest
+em `docker/docker-bake.hcl` (Node 26.13.1 na 3.5.5), o que já cobre a correção
+de segurança do Node de 21/10/2026.
 
 ## Stack
 
-- Linguagem / runtime: TypeScript, Node `>=22.22` (imagem com Node 24.22.1), pnpm 10.32.1
+- Linguagem / runtime: TypeScript, Node `>=24` (imagem com Node 26.13.1), pnpm 12.4.2
 - Framework: monorepo n8n (turbo; `packages/cli` backend, `packages/frontend` editor)
 - Banco / filas / cache: Postgres (`DB_TYPE=postgresdb`)
-- Integrações externas: task runners externos (`n8nio/runners:2.25.1`) em produção
+- Integrações externas: task runners externos (`n8nio/runners:3.5.5`) em produção
 
 ## Estrutura
 
@@ -66,27 +70,33 @@ Onde os valores de produção ficam: `<preencher>`. **Valor nunca vai para o git
 
 ## Deploy e versão
 
-Não tem pipeline Woodpecker. A imagem é montada à mão:
+Não tem pipeline Woodpecker. A imagem é montada à mão, no Linux ou no WSL (os
+scripts de build não funcionam no Windows):
 
 ```bash
-IMAGE_BASE_NAME=copapel/n8n IMAGE_TAG=2.25.1 pnpm build:docker
-docker push copapel/n8n:2.25.1
+pnpm install --frozen-lockfile
+pnpm build:n8n
+IMAGE_BASE_NAME=copapel/n8n IMAGE_TAG=3.5.5 N8N_VERSION=3.5.5 N8N_RELEASE_TYPE=stable \
+  RUNNERS_IMAGE_BASE_NAME=copapel/runners-local node scripts/dockerize-n8n.mjs
+docker push copapel/n8n:3.5.5
 ```
 
 e a stack sobe com `docker-compose.prod.yml`. Quem faz isso e onde: `<preencher>`.
 Os workflows em `.github/workflows/` vêm do upstream e não publicam a imagem
 da Copapel.
 
-Atualizar o n8n: trazer a tag nova do upstream, reaplicar as mudanças listadas
-em "O que é" e trocar a versão da imagem nos dois compose.
+Atualizar o n8n: criar uma branch a partir da tag nova do upstream
+(`n8n@X.Y.Z`), aplicar com cherry-pick os commits da Copapel e trocar a versão
+da imagem nos compose. Antes, leia o relatório de migração em Settings, que
+mostra o que a versão nova muda nos workflows.
 
 ## Problemas conhecidos
 
 - `docker-compose.local.yml` tem host, usuário e senha de Postgres em texto
   puro e um caminho de volume do Windows de uma máquina específica. A senha
   precisa ser trocada e sair do arquivo.
-- O fork só tem os commits do upstream até 03/06/2026 mais os da Copapel;
-  atualizar exige merge manual.
+- Cada atualização vem de uma tag de release do upstream (hoje `n8n@3.5.5`),
+  não da `master` do upstream.
 
 ## Para agentes de IA
 
