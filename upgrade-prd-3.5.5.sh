@@ -9,9 +9,9 @@
 # Tudo fica registrado em <DIR>/upgrade.log.
 set -Eeuo pipefail
 
-NEW_IMAGE=copapel/n8n:3.5.5
+NEW_IMAGE=ticopapel/n8n:3.5.5
 NEW_RUNNERS_IMAGE=n8nio/runners:3.5.5
-OLD_IMAGE=copapel/n8n:2.36.9-compat
+OLD_IMAGE=ticopapel/n8n:2.36.9-compat
 VOLUME=n8n_n8n_data
 MAIN=n8n
 WORKERS=(n8n-worker-1 n8n-worker-2)
@@ -233,7 +233,7 @@ services:
       interval: 10s
 
   n8n:
-    image: copapel/n8n:2.36.9-compat
+    image: ticopapel/n8n:2.36.9-compat
     container_name: n8n
     restart: always
     # Teto de memória (28/10/2026): pico medido com folga.
@@ -283,7 +283,7 @@ services:
       NODES_EXCLUDE: ""
 
   n8n-worker-1:
-    image: copapel/n8n:2.36.9-compat
+    image: ticopapel/n8n:2.36.9-compat
     container_name: n8n-worker-1
     restart: always
     # Teto de memória (28/10/2026): pico medido com folga.
@@ -342,7 +342,7 @@ services:
       N8N_RUNNERS_TASK_REQUEST_TIMEOUT: "60"
 
   n8n-worker-2:
-    image: copapel/n8n:2.36.9-compat
+    image: ticopapel/n8n:2.36.9-compat
     container_name: n8n-worker-2
     restart: always
     # Teto de memória (28/10/2026): pico medido com folga.
