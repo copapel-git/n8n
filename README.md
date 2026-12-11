@@ -6,7 +6,7 @@
 |---|---|
 | **Status** | Em produção |
 | **Produção** | https://n8n.copapel.com.br (`docker-compose.prod.yml`; stack `n8n-copapel` no Portainer de produção) |
-| **Versão** | n8n `3.5.5` (`packages/cli/package.json`), imagem `copapel/n8n:3.5.5` |
+| **Versão** | n8n `3.5.5` (`packages/cli/package.json`), imagem `ticopapel/n8n:3.5.5` |
 | **Relacionados** | `n8n-skills` (skills lidas pelos agentes de IA desta instância) |
 
 ## O que é
@@ -76,9 +76,9 @@ scripts de build não funcionam no Windows):
 ```bash
 pnpm install --frozen-lockfile
 pnpm build:n8n
-IMAGE_BASE_NAME=copapel/n8n IMAGE_TAG=3.5.5 N8N_VERSION=3.5.5 N8N_RELEASE_TYPE=stable \
-  RUNNERS_IMAGE_BASE_NAME=copapel/runners-local node scripts/dockerize-n8n.mjs
-docker push copapel/n8n:3.5.5
+IMAGE_BASE_NAME=ticopapel/n8n IMAGE_TAG=3.5.5 N8N_VERSION=3.5.5 N8N_RELEASE_TYPE=stable \
+  RUNNERS_IMAGE_BASE_NAME=ticopapel/runners-local node scripts/dockerize-n8n.mjs
+docker push ticopapel/n8n:3.5.5
 ```
 
 e a stack sobe com `docker-compose.prod.yml`. Quem faz isso e onde: `<preencher>`.

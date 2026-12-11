@@ -1,6 +1,6 @@
 services:
   n8n-local:
-    image: copapel/n8n:2.25.1
+    image: ticopapel/n8n:2.25.1
     container_name: n8n-local
     restart: 'no'
     ports:
